@@ -19,7 +19,7 @@ use crate::{
     LiveError,
     scrub::{sanitize_single_line_terminal, truncate_utf8_chars},
     stream::{
-        paint_encoder::{PaintEncoder, normalize_stream_frame},
+        paint_encoder::{PaintEncoder, normalize_and_redact_frame_with_pem_state},
         protocol::{
             MAX_STREAM_FRAME_BYTES, PresentedFrame, STREAM_TITLE_MAX_CHARS, StreamFrame,
             validate_dimensions,
@@ -151,12 +151,13 @@ impl Recording {
         let events = self
             .events
             .iter()
-            .map(|event| {
-                let normalized = normalize_stream_frame(event.frame.clone(), redactor);
-                RecordingEvent {
-                    at_ms: event.at_ms,
-                    frame: redactor.redact_frame_with_pem_state(normalized, &mut pem_state),
-                }
+            .map(|event| RecordingEvent {
+                at_ms: event.at_ms,
+                frame: normalize_and_redact_frame_with_pem_state(
+                    event.frame.clone(),
+                    redactor,
+                    &mut pem_state,
+                ),
             })
             .collect();
         Self { header, events }

@@ -64,20 +64,42 @@ struct TrackedLiteral {
     prefix: String,
 }
 
+/// Effect of one terminal row on cross-row PEM private-key redaction state (`CS-55`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PemRowEffect {
+    /// Row neither opens nor closes a PEM private-key block; incoming PEM state passes through.
+    #[default]
+    PassThrough,
+    /// Row opens a PEM private-key block (last marker is `BEGIN ... PRIVATE KEY`).
+    Open,
+    /// Row closes a PEM private-key block (last marker is `END ... PRIVATE KEY`).
+    Close,
+}
+
+impl PemRowEffect {
+    const fn apply(self, in_pem_block: bool) -> bool {
+        match self {
+            Self::PassThrough => in_pem_block,
+            Self::Open => true,
+            Self::Close => false,
+        }
+    }
+}
+
 /// Cross-frame PEM private-key redaction state tracking scrollback (`History`) and visible
 /// screen rows (`Viewport` / `Patch`) separately so terminal repaints never corrupt clean top
 /// rows while scrolled or incrementally patched PEM bodies remain redacted (`CS-55`).
 #[derive(Debug, Clone, Default)]
 pub struct PemStreamState {
     history_in_pem: bool,
-    viewport_in_pem_after_row: Vec<bool>,
+    viewport_row_effects: Vec<PemRowEffect>,
 }
 
 impl PemStreamState {
     /// Reset all tracked PEM block state (called on [`StreamFrame::Reset`]).
     pub fn reset(&mut self) {
         self.history_in_pem = false;
-        self.viewport_in_pem_after_row.clear();
+        self.viewport_row_effects.clear();
     }
 
     /// Borrow whether the scrollback history stream currently ends inside an open PEM block.
@@ -88,6 +110,17 @@ impl PemStreamState {
     /// Mutable reference to the scrollback history PEM state.
     pub fn history_in_pem_mut(&mut self) -> &mut bool {
         &mut self.history_in_pem
+    }
+
+    fn viewport_pem_before(&self, row_index: usize) -> bool {
+        let limit = row_index.min(self.viewport_row_effects.len());
+        let mut pem = self.history_in_pem;
+        if let Some(prefix) = self.viewport_row_effects.get(..limit) {
+            for &effect in prefix {
+                pem = effect.apply(pem);
+            }
+        }
+        pem
     }
 }
 
@@ -263,13 +296,55 @@ impl StreamRedactor {
         osc8_payload_has_secret(payload, |text| self.contains_secret(text))
     }
 
+    fn redact_row_with_pem_state_effect(
+        &self,
+        row: &str,
+        in_pem_block: &mut bool,
+    ) -> (StreamRow, PemRowEffect) {
+        let was_in_pem = *in_pem_block;
+        let effect = pem_row_effect(row);
+        *in_pem_block = effect.apply(was_in_pem);
+        let out = if was_in_pem {
+            REDACTION_PLACEHOLDER.to_owned()
+        } else {
+            self.redact_row(row)
+        };
+        (out, effect)
+    }
+
     /// Redact a single row while updating cross-row PEM private-key block state so base64 key
     /// body rows following a `-----BEGIN ... PRIVATE KEY-----` row are always masked (`CS-55`).
     pub fn redact_row_with_pem_state(&self, row: &str, in_pem_block: &mut bool) -> StreamRow {
-        if advance_pem_block_state(row, in_pem_block) {
-            return REDACTION_PLACEHOLDER.to_owned();
+        self.redact_row_with_pem_state_effect(row, in_pem_block).0
+    }
+
+    /// Redact a single pre-normalized row whose non-lossy visible stream text (`visible_row`) has
+    /// not yet been collapsed to `image_placeholder`, deriving cross-row PEM private-key state
+    /// from `visible_row` before applying image substitution (`CS-55`).
+    pub(crate) fn redact_visible_row_with_pem_state(
+        &self,
+        visible_row: &str,
+        has_image: bool,
+        image_placeholder: &str,
+        in_pem_block: &mut bool,
+    ) -> (StreamRow, PemRowEffect) {
+        let was_in_pem = *in_pem_block;
+        let effect = pem_row_effect(visible_row);
+        *in_pem_block = effect.apply(was_in_pem);
+        if was_in_pem {
+            return (REDACTION_PLACEHOLDER.to_owned(), effect);
         }
-        self.redact_row(row)
+        let redacted = self.redact_row(visible_row);
+        let out = if has_image {
+            if *in_pem_block || redacted != visible_row {
+                REDACTION_PLACEHOLDER.to_owned()
+            } else {
+                image_placeholder.to_owned()
+            }
+        } else {
+            redacted
+        };
+        (out, effect)
     }
 
     /// Redact every row carried inside a [`StreamFrame`], tracking PEM private-key blocks across
@@ -286,67 +361,9 @@ impl StreamRedactor {
         frame: StreamFrame,
         state: &mut PemStreamState,
     ) -> StreamFrame {
-        match frame {
-            StreamFrame::Resize { cols, rows } => StreamFrame::Resize { cols, rows },
-            StreamFrame::History { rows } => StreamFrame::History {
-                rows: rows
-                    .iter()
-                    .map(|row| self.redact_row_with_pem_state(row, &mut state.history_in_pem))
-                    .collect(),
-            },
-            StreamFrame::Viewport { rows } => {
-                let mut pem = state.history_in_pem;
-                let mut after = Vec::with_capacity(rows.len().min(usize::from(MAX_STREAM_ROWS)));
-                let redacted_rows = rows
-                    .iter()
-                    .map(|row| {
-                        let out = self.redact_row_with_pem_state(row, &mut pem);
-                        if after.len() < usize::from(MAX_STREAM_ROWS) {
-                            after.push(pem);
-                        }
-                        out
-                    })
-                    .collect();
-                state.viewport_in_pem_after_row = after;
-                StreamFrame::Viewport {
-                    rows: redacted_rows,
-                }
-            }
-            StreamFrame::Patch { ops, rows } => {
-                let target_len = usize::from(rows.min(MAX_STREAM_ROWS));
-                state
-                    .viewport_in_pem_after_row
-                    .resize(target_len, state.history_in_pem);
-                let redacted_ops = ops
-                    .into_iter()
-                    .map(|(index, row)| {
-                        let idx = usize::from(index);
-                        let mut pem = if idx == 0 {
-                            state.history_in_pem
-                        } else {
-                            state
-                                .viewport_in_pem_after_row
-                                .get(idx.saturating_sub(1))
-                                .copied()
-                                .unwrap_or(state.history_in_pem)
-                        };
-                        let out = self.redact_row_with_pem_state(&row, &mut pem);
-                        if let Some(slot) = state.viewport_in_pem_after_row.get_mut(idx) {
-                            *slot = pem;
-                        }
-                        (index, out)
-                    })
-                    .collect();
-                StreamFrame::Patch {
-                    ops: redacted_ops,
-                    rows,
-                }
-            }
-            StreamFrame::Reset => {
-                state.reset();
-                StreamFrame::Reset
-            }
-        }
+        redact_frame_with_pem_state_using(frame, state, |row, pem| {
+            self.redact_row_with_pem_state_effect(row, pem)
+        })
     }
 
     fn collect_sensitive_spans(&self, plain: &str) -> Vec<(usize, usize)> {
@@ -469,25 +486,112 @@ impl StreamRedactor {
     }
 }
 
-/// Advance cross-row PEM private-key block state for one normalized row and return whether the
-/// stream was already inside an open PEM block prior to `row` (`CS-55`).
-pub(crate) fn advance_pem_block_state(row: &str, in_pem_block: &mut bool) -> bool {
-    let was_in_pem = *in_pem_block;
+/// Redact every row carried by `frame` using `redact_row` while maintaining exact per-row PEM
+/// effects across `Resize`, `History`, `Viewport`, sparse or out-of-order `Patch`, and `Reset`
+/// frames (`CS-55`).
+pub(crate) fn redact_frame_with_pem_state_using(
+    frame: StreamFrame,
+    state: &mut PemStreamState,
+    mut redact_row: impl FnMut(&str, &mut bool) -> (StreamRow, PemRowEffect),
+) -> StreamFrame {
+    match frame {
+        StreamFrame::Resize { cols, rows } => {
+            let target_len = usize::from(rows.min(MAX_STREAM_ROWS));
+            state
+                .viewport_row_effects
+                .resize(target_len, PemRowEffect::PassThrough);
+            StreamFrame::Resize { cols, rows }
+        }
+        StreamFrame::History { rows } => StreamFrame::History {
+            rows: rows
+                .iter()
+                .map(|row| redact_row(row, &mut state.history_in_pem).0)
+                .collect(),
+        },
+        StreamFrame::Viewport { rows } => {
+            let mut pem = state.history_in_pem;
+            let mut effects = Vec::with_capacity(rows.len().min(usize::from(MAX_STREAM_ROWS)));
+            let redacted_rows = rows
+                .iter()
+                .map(|row| {
+                    let (out, effect) = redact_row(row, &mut pem);
+                    if effects.len() < usize::from(MAX_STREAM_ROWS) {
+                        effects.push(effect);
+                    }
+                    out
+                })
+                .collect();
+            state.viewport_row_effects = effects;
+            StreamFrame::Viewport {
+                rows: redacted_rows,
+            }
+        }
+        StreamFrame::Patch { ops, rows } => {
+            let target_len = usize::from(rows.min(MAX_STREAM_ROWS));
+            state
+                .viewport_row_effects
+                .resize(target_len, PemRowEffect::PassThrough);
+
+            let mut indexed_ops: Vec<(usize, u16, StreamRow)> = ops
+                .into_iter()
+                .enumerate()
+                .map(|(op_pos, (row_index, row))| (op_pos, row_index, row))
+                .collect();
+            indexed_ops.sort_by_key(|&(op_pos, row_index, _)| (row_index, op_pos));
+
+            let mut processed: Vec<(usize, u16, StreamRow)> = Vec::with_capacity(indexed_ops.len());
+            for (op_pos, row_index, row) in indexed_ops {
+                let idx = usize::from(row_index);
+                let mut pem = state.viewport_pem_before(idx);
+                let (out, effect) = redact_row(&row, &mut pem);
+                if let Some(slot) = state.viewport_row_effects.get_mut(idx) {
+                    *slot = effect;
+                }
+                processed.push((op_pos, row_index, out));
+            }
+            processed.sort_by_key(|&(op_pos, _, _)| op_pos);
+
+            let redacted_ops = processed
+                .into_iter()
+                .map(|(_, row_index, out)| (row_index, out))
+                .collect();
+            StreamFrame::Patch {
+                ops: redacted_ops,
+                rows,
+            }
+        }
+        StreamFrame::Reset => {
+            state.reset();
+            StreamFrame::Reset
+        }
+    }
+}
+
+/// Determine the PEM private-key block transition effect of one visible/normalized row (`CS-55`).
+pub(crate) fn pem_row_effect(row: &str) -> PemRowEffect {
     let plain = strip_ansi_sequences(row);
     let last_begin = last_pem_private_key_begin_end(&plain);
     let last_end = last_pem_private_key_end_end(&plain);
 
-    if was_in_pem {
-        if let Some(end_pos) = last_end {
-            // Close unless a new BEGIN marker appears after END on the same row.
-            *in_pem_block = last_begin.is_some_and(|begin_pos| begin_pos > end_pos);
+    match (last_begin, last_end) {
+        (Some(begin_pos), Some(end_pos)) => {
+            if begin_pos > end_pos {
+                PemRowEffect::Open
+            } else {
+                PemRowEffect::Close
+            }
         }
-    } else if let Some(begin_pos) = last_begin {
-        if last_end.is_none_or(|end_pos| end_pos < begin_pos) {
-            *in_pem_block = true;
-        }
+        (Some(_), None) => PemRowEffect::Open,
+        (None, Some(_)) => PemRowEffect::Close,
+        (None, None) => PemRowEffect::PassThrough,
     }
+}
 
+/// Advance cross-row PEM private-key block state for one normalized row and return whether the
+/// stream was already inside an open PEM block prior to `row` (`CS-55`).
+pub(crate) fn advance_pem_block_state(row: &str, in_pem_block: &mut bool) -> bool {
+    let was_in_pem = *in_pem_block;
+    *in_pem_block = pem_row_effect(row).apply(was_in_pem);
     was_in_pem
 }
 

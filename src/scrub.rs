@@ -507,8 +507,13 @@ pub(crate) fn strip_ansi_sequences(input: &str) -> String {
                 }
             }
             Some(_) => {
-                for seq_ch in chars.by_ref() {
-                    if !(' '..='/').contains(&seq_ch) {
+                while let Some(seq_ch) = chars.peek().copied() {
+                    if (' '..='/').contains(&seq_ch) {
+                        chars.next();
+                    } else {
+                        if ('0'..='~').contains(&seq_ch) {
+                            chars.next();
+                        }
                         break;
                     }
                 }

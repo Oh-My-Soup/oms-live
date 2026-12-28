@@ -15,7 +15,7 @@ use crate::{
     LiveError,
     scrub::{sanitize_single_line_terminal, truncate_utf8_chars, validate_broker_http_url},
     stream::{
-        paint_encoder::normalize_stream_frame,
+        paint_encoder::normalize_and_redact_frame_with_pem_state,
         protocol::{
             STREAM_CHAT_TEXT_MAX_CHARS, STREAM_LOCAL_PROTO, STREAM_TITLE_MAX_CHARS,
             STREAM_WIRE_PROTO, StreamChatMessage, StreamFrame, StreamPaneFrame, StreamScreen,
@@ -339,10 +339,11 @@ impl StreamMuxHost {
                         "unexpected control frame".to_owned(),
                     ));
                 };
-                let normalized = normalize_stream_frame(screen_frame, &self.redactor);
-                let redacted = self
-                    .redactor
-                    .redact_frame_with_pem_state(normalized, &mut pane.pem_state);
+                let redacted = normalize_and_redact_frame_with_pem_state(
+                    screen_frame,
+                    &self.redactor,
+                    &mut pane.pem_state,
+                );
                 pane.screen.apply(&redacted)?;
                 screen_frame_to_pane_wire(pane.id, redacted)
             }

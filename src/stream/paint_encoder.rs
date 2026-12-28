@@ -13,7 +13,10 @@ use crate::{
         protocol::{
             PresentedFrame, STREAM_HISTORY_LIMIT, StreamFrame, StreamRow, validate_dimensions,
         },
-        redactor::{PemStreamState, StreamRedactor, advance_pem_block_state},
+        redactor::{
+            PemRowEffect, PemStreamState, StreamRedactor, advance_pem_block_state,
+            redact_frame_with_pem_state_using,
+        },
     },
 };
 
@@ -23,8 +26,28 @@ pub const STREAM_FLUSH_INTERVAL_MS: u64 = 50;
 /// Unicode Kitty graphics placeholder codepoint (`U+10EEEE`).
 const IMAGE_PLACEHOLDER: char = '\u{10eeee}';
 
+/// Stream placeholder emitted for non-secret rows carrying Kitty, iTerm2, or Sixel graphics.
+const IMAGE_ROW_PLACEHOLDER: &str = "[image]";
+
 /// Maximum recursive unwrapping depth for nested `tmux;` DCS passthrough sequences (`CS-37`).
 const MAX_TMUX_NESTING_DEPTH: usize = 4;
+
+/// Non-lossy normalized stream row carrying visible text before collapsing image-bearing rows to
+/// `[image]`, so PEM-state scanning and secret redaction inspect the visible text first (`CS-55`).
+struct NormalizedStreamRow {
+    visible_stream_row: StreamRow,
+    has_image: bool,
+}
+
+impl NormalizedStreamRow {
+    fn into_stream_row(self) -> StreamRow {
+        if self.has_image {
+            IMAGE_ROW_PLACEHOLDER.to_owned()
+        } else {
+            self.visible_stream_row
+        }
+    }
+}
 
 /// Convert one terminal row into the stream-safe ANSI subset.
 ///
@@ -32,27 +55,18 @@ const MAX_TMUX_NESTING_DEPTH: usize = 4;
 /// contributes its visible text payload without terminal-specific scaling, while
 /// Kitty/iTerm2/Sixel graphics placements collapse to `[image]`.
 pub fn normalize_stream_row(row: &str) -> StreamRow {
-    normalize_stream_row_depth(row, 0, None)
+    normalize_stream_row_parts(row, None).into_stream_row()
 }
 
-/// Convert one terminal row into the stream-safe ANSI subset while checking every OSC 8
-/// hyperlink payload against `redactor` (or built-in secret rules when `redactor` is `None`).
-pub(crate) fn normalize_stream_row_with_redactor(
-    row: &str,
-    redactor: Option<&StreamRedactor>,
-) -> StreamRow {
-    normalize_stream_row_depth(row, 0, redactor)
+fn normalize_stream_row_parts(row: &str, redactor: Option<&StreamRedactor>) -> NormalizedStreamRow {
+    normalize_stream_row_parts_depth(row, 0, redactor)
 }
 
-fn normalize_stream_row_depth(
+fn normalize_stream_row_parts_depth(
     row: &str,
     depth: usize,
     redactor: Option<&StreamRedactor>,
-) -> StreamRow {
-    if row.contains(IMAGE_PLACEHOLDER) {
-        return "[image]".to_owned();
-    }
-
+) -> NormalizedStreamRow {
     let bytes = row.as_bytes();
     let mut output = String::with_capacity(row.len());
     let mut index = 0usize;
@@ -69,11 +83,15 @@ fn normalize_stream_row_depth(
             let Some(ch) = rest.chars().next() else {
                 break;
             };
-            let code = u32::from(ch);
-            if ((code >= 0x20 && !(0x7f..=0x9f).contains(&code)) || code == 0x09)
-                && !is_bidi_control(ch)
-            {
-                output.push(ch);
+            if ch == IMAGE_PLACEHOLDER {
+                image = true;
+            } else {
+                let code = u32::from(ch);
+                if ((code >= 0x20 && !(0x7f..=0x9f).contains(&code)) || code == 0x09)
+                    && !is_bidi_control(ch)
+                {
+                    output.push(ch);
+                }
             }
             index = index.saturating_add(ch.len_utf8());
             continue;
@@ -119,13 +137,16 @@ fn normalize_stream_row_depth(
             let mut terminated = false;
             let mut terminated_by_st = false;
             while end < bytes.len() {
-                let bell = bytes.get(end) == Some(&0x07);
-                let prev_is_esc =
-                    end > payload_start && bytes.get(end.saturating_sub(1)) == Some(&0x1b);
-                let escaped_tmux_esc = is_tmux_dcs && prev_is_esc;
+                if is_tmux_dcs
+                    && bytes.get(end) == Some(&0x1b)
+                    && bytes.get(end.saturating_add(1)) == Some(&0x1b)
+                {
+                    end = end.saturating_add(2);
+                    continue;
+                }
+                let bell = !is_tmux_dcs && bytes.get(end) == Some(&0x07);
                 let st = bytes.get(end) == Some(&0x1b)
-                    && bytes.get(end.saturating_add(1)) == Some(&b'\\')
-                    && !escaped_tmux_esc;
+                    && bytes.get(end.saturating_add(1)) == Some(&b'\\');
                 if bell {
                     terminated = true;
                     break;
@@ -154,7 +175,14 @@ fn normalize_stream_row_depth(
                 if let Some(after_prefix) = payload.get(3..) {
                     if let Some(sep) = after_prefix.find(';') {
                         if let Some(visible) = after_prefix.get(sep.saturating_add(1)..) {
-                            output.push_str(&sanitize_single_line_terminal(visible));
+                            let cleaned = sanitize_single_line_terminal(visible);
+                            for ch in cleaned.chars() {
+                                if ch == IMAGE_PLACEHOLDER {
+                                    image = true;
+                                } else {
+                                    output.push(ch);
+                                }
+                            }
                         }
                     }
                 }
@@ -166,13 +194,15 @@ fn normalize_stream_row_depth(
             } else if kind == b'P' && depth < MAX_TMUX_NESTING_DEPTH {
                 if let Some(tmux_inner) = payload.strip_prefix("tmux;") {
                     let unescaped = tmux_inner.replace("\x1b\x1b", "\x1b");
-                    let nested =
-                        normalize_stream_row_depth(&unescaped, depth.saturating_add(1), redactor);
-                    if nested == "[image]" {
+                    let nested = normalize_stream_row_parts_depth(
+                        &unescaped,
+                        depth.saturating_add(1),
+                        redactor,
+                    );
+                    if nested.has_image {
                         image = true;
-                    } else {
-                        output.push_str(&nested);
                     }
+                    output.push_str(&nested.visible_stream_row);
                 }
             }
 
@@ -180,7 +210,9 @@ fn normalize_stream_row_depth(
             continue;
         }
 
-        // Single-ESC control sequences: consume intermediate bytes (0x20..=0x2f) plus final byte.
+        // Single-ESC control sequences: consume intermediate bytes (0x20..=0x2f) plus an ECMA-48
+        // ASCII final byte (0x30..=0x7e). Never step mid-codepoint into UTF-8 or swallow a
+        // subsequent ESC (`0x1b`).
         let mut end = index.saturating_add(1);
         while let Some(&seq_byte) = bytes.get(end) {
             if !(0x20..=0x2f).contains(&seq_byte) {
@@ -188,10 +220,20 @@ fn normalize_stream_row_depth(
             }
             end = end.saturating_add(1);
         }
-        index = end.saturating_add(1).min(bytes.len());
+        index = if bytes
+            .get(end)
+            .is_some_and(|&seq_byte| (0x30..=0x7e).contains(&seq_byte))
+        {
+            end.saturating_add(1)
+        } else {
+            end
+        };
     }
 
-    if image { "[image]".to_owned() } else { output }
+    NormalizedStreamRow {
+        visible_stream_row: output,
+        has_image: image,
+    }
 }
 
 fn is_safe_osc8_payload(payload: &str, redactor: Option<&StreamRedactor>) -> bool {
@@ -228,37 +270,33 @@ fn is_safe_osc8_payload(payload: &str, redactor: Option<&StreamRedactor>) -> boo
     !has_secret
 }
 
-/// Normalize every terminal row carried by a [`StreamFrame`] into the stream-safe ANSI subset,
-/// passing OSC 8 hyperlink payloads through `redactor`.
-pub(crate) fn normalize_stream_frame(frame: StreamFrame, redactor: &StreamRedactor) -> StreamFrame {
-    match frame {
-        StreamFrame::Resize { cols, rows } => StreamFrame::Resize { cols, rows },
-        StreamFrame::History { rows } => StreamFrame::History {
-            rows: rows
-                .iter()
-                .map(|row| normalize_stream_row_with_redactor(row, Some(redactor)))
-                .collect(),
-        },
-        StreamFrame::Viewport { rows } => StreamFrame::Viewport {
-            rows: rows
-                .iter()
-                .map(|row| normalize_stream_row_with_redactor(row, Some(redactor)))
-                .collect(),
-        },
-        StreamFrame::Patch { ops, rows } => StreamFrame::Patch {
-            ops: ops
-                .into_iter()
-                .map(|(index, row)| {
-                    (
-                        index,
-                        normalize_stream_row_with_redactor(&row, Some(redactor)),
-                    )
-                })
-                .collect(),
-            rows,
-        },
-        StreamFrame::Reset => StreamFrame::Reset,
-    }
+/// Normalize and redact one terminal row while deriving cross-row PEM private-key state from the
+/// non-lossy visible stream text before collapsing image-bearing rows to `[image]` (`CS-55`).
+pub(crate) fn normalize_and_redact_row_with_pem_state(
+    row: &str,
+    redactor: &StreamRedactor,
+    in_pem_block: &mut bool,
+) -> (StreamRow, PemRowEffect) {
+    let normalized = normalize_stream_row_parts(row, Some(redactor));
+    redactor.redact_visible_row_with_pem_state(
+        &normalized.visible_stream_row,
+        normalized.has_image,
+        IMAGE_ROW_PLACEHOLDER,
+        in_pem_block,
+    )
+}
+
+/// Normalize and redact every terminal row carried by a [`StreamFrame`], deriving PEM private-key
+/// state from non-lossy visible stream text before collapsing image-bearing rows to `[image]`
+/// (`CS-55`).
+pub(crate) fn normalize_and_redact_frame_with_pem_state(
+    frame: StreamFrame,
+    redactor: &StreamRedactor,
+    state: &mut PemStreamState,
+) -> StreamFrame {
+    redact_frame_with_pem_state_using(frame, state, |row, pem| {
+        normalize_and_redact_row_with_pem_state(row, redactor, pem)
+    })
 }
 
 fn is_iterm_file_payload(payload: &str) -> bool {
@@ -371,9 +409,11 @@ impl PaintEncoder {
                 let excess = self.pending_history.len().saturating_sub(target);
                 self.pending_history_skipped = self.pending_history_skipped.saturating_add(excess);
                 for dropped_row in self.pending_history.drain(..excess) {
-                    let normalized =
-                        normalize_stream_row_with_redactor(&dropped_row, Some(&self.redactor));
-                    advance_pem_block_state(&normalized, self.pem_state.history_in_pem_mut());
+                    let normalized = normalize_stream_row_parts(&dropped_row, Some(&self.redactor));
+                    advance_pem_block_state(
+                        &normalized.visible_stream_row,
+                        self.pem_state.history_in_pem_mut(),
+                    );
                 }
             }
         }
@@ -520,17 +560,13 @@ impl PaintEncoder {
             .map(|row| {
                 let was_in_pem = *in_pem_block;
                 let encoded = if was_in_pem {
-                    let normalized = normalize_stream_row_with_redactor(row, Some(&self.redactor));
-                    self.redactor
-                        .redact_row_with_pem_state(&normalized, in_pem_block)
+                    normalize_and_redact_row_with_pem_state(row, &self.redactor, in_pem_block).0
                 } else if let Some(hit) = next_cache.get(row) {
                     hit.clone()
                 } else if let Some(hit) = self.row_cache.get(row) {
                     hit.clone()
                 } else {
-                    let normalized = normalize_stream_row_with_redactor(row, Some(&self.redactor));
-                    self.redactor
-                        .redact_row_with_pem_state(&normalized, in_pem_block)
+                    normalize_and_redact_row_with_pem_state(row, &self.redactor, in_pem_block).0
                 };
                 if !was_in_pem && !*in_pem_block {
                     next_cache.insert(row.clone(), encoded.clone());

@@ -1615,3 +1615,1131 @@ fn paint_encoder_and_redactor_scrub_osc8_hyperlink_secrets_in_query_fragment_mai
     assert!(scrubbed_ndjson.contains("rec-frag"));
     assert!(scrubbed_ndjson.contains("rec-mail"));
 }
+
+#[test]
+fn paint_encoder_preserves_pem_state_across_kitty_iterm_and_sixel_image_rows() {
+    let redactor = StreamRedactor::with_builtin_rules().unwrap();
+
+    let image_pem_pairs: &[(&str, &str, &str)] = &[
+        (
+            "kitty-a-T",
+            "\x1b_Ga=T,f=100;AAAA\x1b\\-----BEGIN RSA PRIVATE KEY-----",
+            "\x1bP0;1q#0\x1b\\-----END RSA PRIVATE KEY-----",
+        ),
+        (
+            "kitty-a-p-suffix",
+            "-----BEGIN EC PRIVATE KEY-----\x1b_Ga=p,i=7\x1b\\",
+            "\u{10eeee}-----END EC PRIVATE KEY-----",
+        ),
+        (
+            "kitty-U-1",
+            "\x1b_GU=1,i=1\x1b\\-----BEGIN PRIVATE KEY-----",
+            "\x1b]1337;File=inline=1:AAAA\x07-----END PRIVATE KEY-----",
+        ),
+        (
+            "kitty-placeholder-prefix",
+            "\u{10eeee}-----BEGIN PRIVATE KEY-----",
+            "\x1b]1337;File=inline=1:AAAA\x1b\\-----END PRIVATE KEY-----",
+        ),
+        (
+            "kitty-placeholder-split",
+            "-----BEGIN \u{10eeee}PRIVATE KEY-----",
+            "-----END \x1bPq#0\x1b\\PRIVATE KEY-----",
+        ),
+        (
+            "iterm-bel",
+            "\x1b]1337;File=inline=1:AAAA\x07-----BEGIN OPENSSH PRIVATE KEY-----",
+            "\x1b_Ga=p,i=2\x1b\\-----END OPENSSH PRIVATE KEY-----",
+        ),
+        (
+            "iterm-st",
+            "\x1b]1337;File=inline=1:AAAA\x1b\\-----BEGIN PRIVATE KEY-----",
+            "\x1b_GU=1,i=2\x1b\\-----END PRIVATE KEY-----",
+        ),
+        (
+            "sixel-prefix",
+            "\x1bP0;1q#0\x1b\\-----BEGIN RSA PRIVATE KEY-----",
+            "\x1bPtmux;\x1b\x1b_Ga=T,f=100;AAAA\x1b\x1b\\-----END RSA PRIVATE KEY-----\x1b\\",
+        ),
+        (
+            "tmux-kitty-inner",
+            "\x1bPtmux;\x1b\x1b_Ga=T,f=100;AAAA\x1b\x1b\\-----BEGIN PRIVATE KEY-----\x1b\\",
+            "\x1bPtmux;\x1b\x1b]1337;File=inline=1:AAAA\x07\x1b\\-----END PRIVATE KEY-----",
+        ),
+        (
+            "tmux-sixel-outer",
+            "\x1bPtmux;\x1b\x1bP0;1q#0\x1b\x1b\\\x1b\\-----BEGIN PRIVATE KEY-----",
+            "\x1bPtmux;\x1b\x1bP0;1q#0\x1b\x1b\\\x1b\\-----END PRIVATE KEY-----",
+        ),
+        (
+            "osc66-with-kitty",
+            "\x1b_Ga=T,f=100;AAAA\x1b\\\x1b]66;s=2;-----BEGIN PRIVATE KEY-----\x07",
+            "\x1b_Ga=T,f=100;BBBB\x1b\\\x1b]66;s=2;-----END PRIVATE KEY-----\x07",
+        ),
+        (
+            "osc66-with-placeholder",
+            "\x1b]66;s=2;\u{10eeee}-----BEGIN PRIVATE KEY-----\x07",
+            "\x1b]66;s=2;\u{10eeee}-----END PRIVATE KEY-----\x07",
+        ),
+        (
+            "sgr-split-with-kitty",
+            "\x1b_Ga=T,f=100;AAAA\x1b\\-----BEGIN \x1b[31mPRIVATE\x1b[0m KEY-----",
+            "\x1b]1337;File=inline=1:AAAA\x07-----END \x1b[31mPRIVATE\x1b[0m KEY-----",
+        ),
+    ];
+
+    for &(label, begin_row, end_row) in image_pem_pairs {
+        // Non-vacuous check: standalone normalization collapses every tested row to `[image]`.
+        assert_eq!(
+            normalize_stream_row(begin_row),
+            "[image]",
+            "case `{label}` begin_row must carry an image placement"
+        );
+        assert_eq!(
+            normalize_stream_row(end_row),
+            "[image]",
+            "case `{label}` end_row must carry an image placement"
+        );
+
+        // 1. Multi-row Viewport: image+BEGIN opens PEM, body & embedded image rows are redacted,
+        // image+END closes PEM, trailing clean text survives, and benign image collapses to [image].
+        let body_one = format!("MIIEpAIBAAKCAQEAviewportBodyOne_{label}");
+        let body_two = format!("MIIEpAIBAAKCAQEAviewportBodyTwo_{label}");
+        let clean_after = format!("prompt$ clean-after-{label}");
+        let mut vp_encoder = PaintEncoder::new(100, 7, redactor.clone()).unwrap();
+        vp_encoder
+            .push(PresentedFrame {
+                columns: 100,
+                rows: 7,
+                history: Vec::new(),
+                viewport: vec![
+                    begin_row.to_owned(),
+                    body_one.clone(),
+                    "\x1b]1337;File=inline=1:INLINE_INSIDE_PEM\x07".to_owned(),
+                    body_two.clone(),
+                    end_row.to_owned(),
+                    clean_after.clone(),
+                    "\x1b_Ga=T,f=100;BENIGN\x1b\\".to_owned(),
+                ],
+                reset: false,
+                alt: false,
+            })
+            .unwrap();
+        let vp_frames = vp_encoder.drain(true);
+        assert_eq!(
+            vp_frames.len(),
+            1,
+            "case `{label}` expected single viewport"
+        );
+        match &vp_frames[0] {
+            StreamFrame::Viewport { rows } => {
+                for (idx, row) in rows.iter().enumerate().take(5) {
+                    assert_eq!(
+                        row, REDACTION_PLACEHOLDER,
+                        "case `{label}` row {idx} should be redacted, got `{row}`"
+                    );
+                }
+                assert_eq!(rows[5], clean_after, "case `{label}` clean row after END");
+                assert_eq!(rows[6], "[image]", "case `{label}` benign image after END");
+            }
+            other => panic!("case `{label}` expected viewport, got {other:?}"),
+        }
+
+        // 2. History -> Viewport transition: image+BEGIN in history seeds viewport PEM state.
+        let hist_vp_body = format!("MIIEpAIBAAKCAQEAhistorySeededBody_{label}");
+        let mut hist_encoder = PaintEncoder::new(100, 4, redactor.clone()).unwrap();
+        hist_encoder
+            .push(PresentedFrame {
+                columns: 100,
+                rows: 4,
+                history: vec![begin_row.to_owned()],
+                viewport: vec![
+                    hist_vp_body.clone(),
+                    end_row.to_owned(),
+                    clean_after.clone(),
+                    "\x1bP0;1q#0\x1b\\".to_owned(),
+                ],
+                reset: false,
+                alt: false,
+            })
+            .unwrap();
+        let hist_frames = hist_encoder.drain(true);
+        assert_eq!(hist_frames.len(), 2, "case `{label}` expected history+vp");
+        assert_eq!(
+            hist_frames[0],
+            StreamFrame::History {
+                rows: vec![REDACTION_PLACEHOLDER.to_owned()],
+            }
+        );
+        match &hist_frames[1] {
+            StreamFrame::Viewport { rows } => {
+                assert_eq!(rows[0], REDACTION_PLACEHOLDER);
+                assert_eq!(rows[1], REDACTION_PLACEHOLDER);
+                assert_eq!(rows[2], clean_after);
+                assert_eq!(rows[3], "[image]");
+            }
+            other => panic!("case `{label}` expected viewport, got {other:?}"),
+        }
+    }
+
+    // 3. Viewport repaint/row_cache check: image+BEGIN row must never be cached as clean `[image]`,
+    // so subsequent repaints updating body rows stay redacted.
+    let mut cache_encoder = PaintEncoder::new(100, 4, redactor.clone()).unwrap();
+    let kitty_begin = "\x1b_Ga=T,f=100;AAAA\x1b\\-----BEGIN RSA PRIVATE KEY-----";
+    cache_encoder
+        .push(PresentedFrame {
+            columns: 100,
+            rows: 4,
+            history: Vec::new(),
+            viewport: vec![
+                "safe header".to_owned(),
+                kitty_begin.to_owned(),
+                "MIIEpAIBAAKCAQEArepaintBodyFirst".to_owned(),
+                "MIIEpAIBAAKCAQEArepaintBodySecond".to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    let first = cache_encoder.drain(true);
+    assert_eq!(
+        first,
+        vec![StreamFrame::Viewport {
+            rows: vec![
+                "safe header".to_owned(),
+                REDACTION_PLACEHOLDER.to_owned(),
+                REDACTION_PLACEHOLDER.to_owned(),
+                REDACTION_PLACEHOLDER.to_owned(),
+            ],
+        }]
+    );
+
+    cache_encoder
+        .push(PresentedFrame {
+            columns: 100,
+            rows: 4,
+            history: Vec::new(),
+            viewport: vec![
+                "safe header".to_owned(),
+                kitty_begin.to_owned(),
+                "MIIEpAIBAAKCAQEArepaintBodyFirst".to_owned(),
+                "MIIEpAIBAAKCAQEArepaintBodyThird".to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    // All redacted rows remain identical -> zero diff frames emitted and zero leak of BodyThird.
+    assert_eq!(cache_encoder.drain(true), Vec::new());
+
+    // 4. Image + END immediately followed by BEGIN on the same row keeps PEM state open.
+    let mut reopen_encoder = PaintEncoder::new(100, 4, redactor).unwrap();
+    reopen_encoder
+        .push(PresentedFrame {
+            columns: 100,
+            rows: 4,
+            history: vec![kitty_begin.to_owned()],
+            viewport: vec![
+                "MIIEpAIBAAKCAQEAkeyOneBody".to_owned(),
+                "\x1b]1337;File=inline=1:REOPEN\x07-----END RSA PRIVATE KEY----- -----BEGIN EC PRIVATE KEY-----"
+                    .to_owned(),
+                "MHcCAQEEIkeyTwoBodyMustStayRedacted".to_owned(),
+                "\x1bP0;1q#0\x1b\\-----END EC PRIVATE KEY-----".to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    let reopen_frames = reopen_encoder.drain(true);
+    match &reopen_frames[1] {
+        StreamFrame::Viewport { rows } => {
+            assert_eq!(rows, &vec![REDACTION_PLACEHOLDER.to_owned(); 4]);
+        }
+        other => panic!("expected viewport frame, got {other:?}"),
+    }
+}
+
+#[test]
+fn paint_encoder_and_recorder_preserve_image_pem_state_across_eviction_and_disk() {
+    let redactor = StreamRedactor::with_builtin_rules().unwrap();
+
+    // 1. Single over-cap (>STREAM_HISTORY_LIMIT) push evicting image+BEGIN across Kitty,
+    // Kitty U+10EEEE, iTerm2, and Sixel preserves PEM state across surviving history & viewport.
+    let eviction_cases: &[(&str, &str, &str)] = &[
+        (
+            "kitty-evict",
+            "\x1b_Ga=T,f=100;AAAA\x1b\\-----BEGIN RSA PRIVATE KEY-----",
+            "\x1bP0;1q#0\x1b\\-----END RSA PRIVATE KEY-----",
+        ),
+        (
+            "placeholder-evict",
+            "\u{10eeee}-----BEGIN PRIVATE KEY-----",
+            "\x1b]1337;File=inline=1:END\x07-----END PRIVATE KEY-----",
+        ),
+        (
+            "iterm-evict",
+            "\x1b]1337;File=inline=1:AAAA\x07-----BEGIN EC PRIVATE KEY-----",
+            "\x1b_Ga=p,i=9\x1b\\-----END EC PRIVATE KEY-----",
+        ),
+        (
+            "sixel-evict",
+            "\x1bP0;1q#0\x1b\\-----BEGIN OPENSSH PRIVATE KEY-----",
+            "\u{10eeee}-----END OPENSSH PRIVATE KEY-----",
+        ),
+    ];
+
+    for &(label, image_begin, image_end) in eviction_cases {
+        let mut encoder = PaintEncoder::new(80, 4, redactor.clone()).unwrap();
+        let total = STREAM_HISTORY_LIMIT + 12;
+        let mut history = Vec::with_capacity(total);
+        history.push("safe-prefix".to_owned());
+        history.push(image_begin.to_owned());
+        for idx in 2..total {
+            history.push(format!("MIIEpAIBAAKCAQEAevictImgBody_{label}_{idx}"));
+        }
+
+        encoder
+            .push(PresentedFrame {
+                columns: 80,
+                rows: 4,
+                history,
+                viewport: vec![
+                    format!("MIIEpAIBAAKCAQEAevictImgViewport_{label}"),
+                    image_end.to_owned(),
+                    format!("clean-post-evict-{label}"),
+                    "\x1b_Ga=T,f=100;OK\x1b\\".to_owned(),
+                ],
+                reset: false,
+                alt: false,
+            })
+            .unwrap();
+
+        let frames = encoder.drain(true);
+        assert_eq!(frames.len(), 2, "case `{label}`");
+        match &frames[0] {
+            StreamFrame::History { rows } => {
+                assert_eq!(rows.len(), STREAM_HISTORY_LIMIT);
+                assert_eq!(rows[0], "… (13 rows skipped)");
+                for row in &rows[1..] {
+                    assert!(!row.contains("evictImgBody"));
+                    assert_eq!(row, REDACTION_PLACEHOLDER);
+                }
+            }
+            other => panic!("case `{label}` expected history, got {other:?}"),
+        }
+        match &frames[1] {
+            StreamFrame::Viewport { rows } => {
+                assert_eq!(rows[0], REDACTION_PLACEHOLDER);
+                assert_eq!(rows[1], REDACTION_PLACEHOLDER);
+                assert_eq!(rows[2], format!("clean-post-evict-{label}"));
+                assert_eq!(rows[3], "[image]");
+            }
+            other => panic!("case `{label}` expected viewport, got {other:?}"),
+        }
+    }
+
+    // 2. Multi-push accumulation before drain evicting an earlier iTerm2+BEGIN row.
+    let mut multi = PaintEncoder::new(80, 3, redactor.clone()).unwrap();
+    let mut push1 = Vec::with_capacity(1_500);
+    push1.push("\x1b]1337;File=inline=1:MULTI\x07-----BEGIN EC PRIVATE KEY-----".to_owned());
+    for idx in 1..1_500 {
+        push1.push(format!("MHcCAQEEIimgMultiPushOne_{idx}"));
+    }
+    multi
+        .push(PresentedFrame {
+            columns: 80,
+            rows: 3,
+            history: push1,
+            viewport: vec!["MHcCAQEEIimgMultiMid".to_owned()],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+
+    let mut push2 = Vec::with_capacity(1_000);
+    for idx in 0..1_000 {
+        push2.push(format!("MHcCAQEEIimgMultiPushTwo_{idx}"));
+    }
+    multi
+        .push(PresentedFrame {
+            columns: 80,
+            rows: 3,
+            history: push2,
+            viewport: vec![
+                "MHcCAQEEIimgMultiViewport".to_owned(),
+                "\x1bP0;1q#0\x1b\\-----END EC PRIVATE KEY-----".to_owned(),
+                "multi-clean".to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    let multi_frames = multi.drain(true);
+    match &multi_frames[0] {
+        StreamFrame::History { rows } => {
+            assert_eq!(rows.len(), STREAM_HISTORY_LIMIT);
+            assert_eq!(rows[0], "… (501 rows skipped)");
+            for row in &rows[1..] {
+                assert!(!row.contains("imgMultiPush"));
+                assert_eq!(row, REDACTION_PLACEHOLDER);
+            }
+        }
+        other => panic!("expected history frame, got {other:?}"),
+    }
+    match &multi_frames[1] {
+        StreamFrame::Viewport { rows } => {
+            assert_eq!(rows[0], REDACTION_PLACEHOLDER);
+            assert_eq!(rows[1], REDACTION_PLACEHOLDER);
+            assert_eq!(rows[2], "multi-clean");
+        }
+        other => panic!("expected viewport frame, got {other:?}"),
+    }
+
+    // 3. Evicted image+END closes an already-open PEM block so surviving clean rows stay visible.
+    let mut close_enc = PaintEncoder::new(80, 2, redactor.clone()).unwrap();
+    close_enc
+        .push(PresentedFrame {
+            columns: 80,
+            rows: 2,
+            history: vec!["\x1b_Ga=T,f=100;OPEN\x1b\\-----BEGIN PRIVATE KEY-----".to_owned()],
+            viewport: vec![
+                "MIIEopenBeforeClose1".to_owned(),
+                "MIIEopenBeforeClose2".to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    let open_batch = close_enc.drain(true);
+    assert_eq!(
+        open_batch[1],
+        StreamFrame::Viewport {
+            rows: vec![
+                REDACTION_PLACEHOLDER.to_owned(),
+                REDACTION_PLACEHOLDER.to_owned(),
+            ],
+        }
+    );
+
+    let mut close_hist = Vec::with_capacity(STREAM_HISTORY_LIMIT + 5);
+    close_hist.push("\x1b]1337;File=inline=1:CLOSE\x07-----END PRIVATE KEY-----".to_owned());
+    for idx in 1..(STREAM_HISTORY_LIMIT + 5) {
+        close_hist.push(format!("clean-after-evicted-img-end-{idx}"));
+    }
+    close_enc
+        .push(PresentedFrame {
+            columns: 80,
+            rows: 2,
+            history: close_hist,
+            viewport: vec!["viewport-after-evicted-img-end".to_owned(), "ok".to_owned()],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    let closed_batch = close_enc.drain(true);
+    match &closed_batch[0] {
+        StreamFrame::History { rows } => {
+            assert_eq!(rows.len(), STREAM_HISTORY_LIMIT);
+            assert_eq!(rows[1], "clean-after-evicted-img-end-6");
+        }
+        other => panic!("expected history frame, got {other:?}"),
+    }
+    match &closed_batch[1] {
+        StreamFrame::Viewport { rows } => {
+            assert_eq!(rows[0], "viewport-after-evicted-img-end");
+            assert_eq!(rows[1], "ok");
+        }
+        other => panic!("expected viewport frame, got {other:?}"),
+    }
+
+    // 4. On-disk .ompcast StreamRecorder regression covering multi-row Kitty, over-cap iTerm2
+    // eviction, and Sixel history->viewport PEM blocks with zero leaked bytes on disk.
+    let temp = tempfile::tempdir().unwrap();
+    let rec_dir = temp.path().join("image-pem-disk");
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let mut recorder = StreamRecorder::start_with_clock(
+        RecordingStartOptions {
+            recordings_dir: rec_dir.clone(),
+            relative_filename: "image-pem.ompcast".to_owned(),
+            cols: 80,
+            rows: 4,
+            title: "image pem on disk".to_owned(),
+            created_at: "2026-12-28T00:00:00Z".to_owned(),
+            redactor,
+        },
+        clock.clone(),
+    )
+    .unwrap();
+
+    // Paint 1: multi-row Kitty + BEGIN RSA PRIVATE KEY in viewport.
+    recorder
+        .record_paint(PresentedFrame {
+            columns: 80,
+            rows: 4,
+            history: Vec::new(),
+            viewport: vec![
+                "\x1b_Ga=T,f=100;DISK1\x1b\\-----BEGIN RSA PRIVATE KEY-----".to_owned(),
+                "MIIEpAIBAAKCAQEAdiskKittyBodySecret".to_owned(),
+                "\x1bP0;1q#0\x1b\\-----END RSA PRIVATE KEY-----".to_owned(),
+                "disk-clean-after-kitty".to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+
+    // Paint 2: over-cap (>STREAM_HISTORY_LIMIT) iTerm2 + BEGIN EC PRIVATE KEY evicted from history.
+    clock.advance_ms(100);
+    let mut disk_overcap = Vec::with_capacity(STREAM_HISTORY_LIMIT + 10);
+    disk_overcap.push("\x1b]1337;File=inline=1:DISK2\x07-----BEGIN EC PRIVATE KEY-----".to_owned());
+    for idx in 1..(STREAM_HISTORY_LIMIT + 10) {
+        disk_overcap.push(format!("MHcCAQEEIdiskItermEvictedBody_{idx}"));
+    }
+    recorder
+        .record_paint(PresentedFrame {
+            columns: 80,
+            rows: 4,
+            history: disk_overcap,
+            viewport: vec![
+                "MHcCAQEEIdiskItermViewportBody".to_owned(),
+                "\u{10eeee}-----END EC PRIVATE KEY-----".to_owned(),
+                "disk-clean-after-iterm".to_owned(),
+                "\x1b_Ga=T,f=100;SAFE\x1b\\".to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+
+    // Paint 3: Sixel + BEGIN OPENSSH PRIVATE KEY in history into viewport.
+    clock.advance_ms(100);
+    recorder
+        .record_paint(PresentedFrame {
+            columns: 80,
+            rows: 4,
+            history: vec!["\x1bP0;1q#0\x1b\\-----BEGIN OPENSSH PRIVATE KEY-----".to_owned()],
+            viewport: vec![
+                "b3BlbnNzaC1rZXktdjEdiskSixelBodySecret".to_owned(),
+                "\x1b]1337;File=inline=1:END3\x1b\\-----END OPENSSH PRIVATE KEY-----".to_owned(),
+                "disk-clean-after-sixel".to_owned(),
+                "ready".to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+
+    let path = recorder.path().to_path_buf();
+    let recording = recorder.finish().unwrap();
+    private::check_private(&path).unwrap();
+
+    let raw_on_disk = std::fs::read_to_string(&path).unwrap();
+    for forbidden in [
+        "diskKittyBodySecret",
+        "diskItermEvictedBody",
+        "diskItermViewportBody",
+        "diskSixelBodySecret",
+        "BEGIN RSA PRIVATE KEY",
+        "BEGIN EC PRIVATE KEY",
+        "BEGIN OPENSSH PRIVATE KEY",
+        "END RSA PRIVATE KEY",
+        "END EC PRIVATE KEY",
+        "END OPENSSH PRIVATE KEY",
+    ] {
+        assert!(
+            !raw_on_disk.contains(forbidden),
+            "on-disk .ompcast leaked `{forbidden}`"
+        );
+    }
+    assert!(raw_on_disk.contains(REDACTION_PLACEHOLDER));
+    assert!(raw_on_disk.contains("disk-clean-after-kitty"));
+    assert!(raw_on_disk.contains("disk-clean-after-iterm"));
+    assert!(raw_on_disk.contains("disk-clean-after-sixel"));
+    assert!(raw_on_disk.contains("[image]"));
+
+    let reloaded = StreamRecorder::load_confined(&rec_dir, "image-pem.ompcast", false).unwrap();
+    assert_eq!(reloaded, recording);
+}
+
+#[test]
+fn stream_mux_host_and_recording_redact_with_preserve_pem_state_on_image_rows() {
+    let redactor = StreamRedactor::with_builtin_rules().unwrap();
+
+    // 1. StreamMuxHost: Kitty/iTerm2/Sixel/U+10EEEE + BEGIN/END across History, Viewport & Patch.
+    let mut host = StreamMuxHost::new("Image PEM mux", redactor.clone()).unwrap();
+    let hello = serde_json::to_vec(&StreamSessionFrame::Hello {
+        proto: STREAM_LOCAL_PROTO,
+        session_id: "sess-img-pem".to_owned(),
+        title: "img-pem".to_owned(),
+        cols: 80,
+        rows: 4,
+    })
+    .unwrap();
+    host.ingest_local_line(1, &hello).unwrap();
+
+    let history_frame = serde_json::to_vec(&StreamSessionFrame::History {
+        rows: vec!["\x1b_Ga=T,f=100;MUX\x1b\\-----BEGIN RSA PRIVATE KEY-----".to_owned()],
+    })
+    .unwrap();
+    host.ingest_local_line(1, &history_frame).unwrap();
+
+    let vp = serde_json::to_vec(&StreamSessionFrame::Viewport {
+        rows: vec![
+            "MIIEpAIBAAKCAQEAmuxKittySeededBody".to_owned(),
+            "\x1b]1337;File=inline=1:MUXEND\x07-----END RSA PRIVATE KEY-----".to_owned(),
+            "mux-clean-after-iterm-end".to_owned(),
+            "\x1bP0;1q#0\x1b\\".to_owned(),
+        ],
+    })
+    .unwrap();
+    host.ingest_local_line(1, &vp).unwrap();
+    let screen = host.pane_screen(1).unwrap();
+    assert_eq!(screen.history, vec![REDACTION_PLACEHOLDER.to_owned()]);
+    assert_eq!(screen.viewport[0], REDACTION_PLACEHOLDER);
+    assert_eq!(screen.viewport[1], REDACTION_PLACEHOLDER);
+    assert_eq!(screen.viewport[2], "mux-clean-after-iterm-end");
+    assert_eq!(screen.viewport[3], "[image]");
+
+    // Incremental Patch: row 0 opens PEM with Sixel+BEGIN, row 1 holds secret body, row 2 closes
+    // with Kitty U+10EEEE+END, row 3 stays clean.
+    let hist_close = serde_json::to_vec(&StreamSessionFrame::History {
+        rows: vec!["\u{10eeee}-----END RSA PRIVATE KEY-----".to_owned()],
+    })
+    .unwrap();
+    host.ingest_local_line(1, &hist_close).unwrap();
+
+    let patch = serde_json::to_vec(&StreamSessionFrame::Patch {
+        ops: vec![
+            (
+                0,
+                "\x1bP0;1q#0\x1b\\-----BEGIN EC PRIVATE KEY-----".to_owned(),
+            ),
+            (1, "MHcCAQEEImuxPatchBodySecret".to_owned()),
+            (2, "\u{10eeee}-----END EC PRIVATE KEY-----".to_owned()),
+            (3, "mux-clean-after-patch-end".to_owned()),
+        ],
+        rows: 4,
+    })
+    .unwrap();
+    host.ingest_local_line(1, &patch).unwrap();
+    let patched_screen = host.pane_screen(1).unwrap();
+    assert_eq!(patched_screen.viewport[0], REDACTION_PLACEHOLDER);
+    assert_eq!(patched_screen.viewport[1], REDACTION_PLACEHOLDER);
+    assert_eq!(patched_screen.viewport[2], REDACTION_PLACEHOLDER);
+    assert_eq!(patched_screen.viewport[3], "mux-clean-after-patch-end");
+
+    let replay_json = serde_json::to_string(&host.replay_frames()).unwrap();
+    assert!(!replay_json.contains("muxKittySeededBody"));
+    assert!(!replay_json.contains("muxPatchBodySecret"));
+    assert!(!replay_json.contains("BEGIN RSA PRIVATE KEY"));
+    assert!(!replay_json.contains("BEGIN EC PRIVATE KEY"));
+
+    // 2. Recording::redact_with (also enforces pre-upload ClipUploader redaction).
+    let raw_rec = parse_recording(concat!(
+        r#"{"ompcast":1,"cols":80,"rows":4,"title":"img-pem","createdAt":"2026-12-28T00:00:00Z"}"#,
+        "\n",
+        r#"[0,{"t":"history","rows":["\u001b_Ga=T,f=100;REC\u001b\\-----BEGIN PRIVATE KEY-----"]}]"#,
+        "\n",
+        r#"[10,{"t":"viewport","rows":["MIIErecKittyBodySecret","\u001b]1337;File=inline=1:REC\u0007-----END PRIVATE KEY-----","rec-clean-1","\u001bP0;1q#0\u001b\\"]}]"#,
+        "\n",
+        r#"[20,{"t":"history","rows":["\u001bP0;1q#0\u001b\\-----END PRIVATE KEY-----"]}]"#,
+        "\n",
+        r#"[30,{"t":"patch","ops":[[0,"\u001bP0;1q#0\u001b\\-----BEGIN OPENSSH PRIVATE KEY-----"],[1,"b3BlbnNzaC1rZXktdjErecPatchBodySecret"],[2,"\udbfb\udeee-----END OPENSSH PRIVATE KEY-----"],[3,"rec-clean-2"]],"rows":4}]"#,
+        "\n"
+    ))
+    .unwrap();
+    assert!(matches!(
+        &raw_rec.events[3].frame,
+        StreamFrame::Patch { ops, .. } if ops[2].1.contains('\u{10eeee}')
+    ));
+    let scrubbed = raw_rec.redact_with(&redactor);
+    let ndjson = scrubbed.to_ndjson().unwrap();
+    assert!(!ndjson.contains("MIIErecKittyBodySecret"));
+    assert!(!ndjson.contains("recPatchBodySecret"));
+    assert!(!ndjson.contains("BEGIN PRIVATE KEY"));
+    assert!(!ndjson.contains("BEGIN OPENSSH PRIVATE KEY"));
+    assert!(ndjson.contains(REDACTION_PLACEHOLDER));
+    assert!(ndjson.contains("rec-clean-1"));
+    assert!(ndjson.contains("rec-clean-2"));
+    assert!(ndjson.contains("[image]"));
+}
+
+#[test]
+fn paint_encoder_handles_single_esc_utf8_doubled_esc_image_secrets_and_cache_transitions() {
+    let registered_literal = "oms-img-registered-secret-42";
+    let redactor = StreamRedactor::new(StreamRedactorConfig {
+        literal_secrets: vec![registered_literal.to_owned()],
+        extra_patterns: Vec::new(),
+    })
+    .unwrap();
+
+    // 1. Single-ESC followed by multi-byte UTF-8 (U+10EEEE or box-drawing `│`) or doubled ESC
+    // must never truncate mid-codepoint or swallow the second ESC.
+    let tricky_cases: &[(&str, &str, &str, bool)] = &[
+        (
+            "esc-before-placeholder",
+            "\x1b\u{10eeee}-----BEGIN PRIVATE KEY-----",
+            "\x1b\u{10eeee}-----END PRIVATE KEY-----",
+            true,
+        ),
+        (
+            "esc-before-multibyte-box",
+            "\x1b│-----BEGIN RSA PRIVATE KEY-----",
+            "\x1b│-----END RSA PRIVATE KEY-----",
+            false,
+        ),
+        (
+            "doubled-esc-kitty",
+            "\x1b\x1b_Ga=T,f=100;AAAA\x1b\\-----BEGIN EC PRIVATE KEY-----",
+            "\x1b\x1b_Ga=T,f=100;END\x1b\\-----END EC PRIVATE KEY-----",
+            true,
+        ),
+    ];
+
+    for &(label, begin_row, end_row, expect_image) in tricky_cases {
+        if expect_image {
+            assert_eq!(
+                normalize_stream_row(begin_row),
+                "[image]",
+                "case `{label}` must still recognize image placement"
+            );
+            assert_eq!(
+                normalize_stream_row(end_row),
+                "[image]",
+                "case `{label}` end must still recognize image placement"
+            );
+        } else {
+            assert!(
+                normalize_stream_row(begin_row).contains("│-----BEGIN RSA PRIVATE KEY-----"),
+                "case `{label}` must preserve multi-byte char and PEM marker"
+            );
+        }
+
+        // Viewport + History eviction check for each tricky ESC sequence.
+        let mut enc = PaintEncoder::new(100, 4, redactor.clone()).unwrap();
+        enc.push(PresentedFrame {
+            columns: 100,
+            rows: 4,
+            history: Vec::new(),
+            viewport: vec![
+                begin_row.to_owned(),
+                format!("MIIEpAIBAAKCAQEAtrickyBody_{label}"),
+                end_row.to_owned(),
+                format!("clean-after-{label}"),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+        let expected_begin = if expect_image {
+            REDACTION_PLACEHOLDER.to_owned()
+        } else {
+            format!("│{REDACTION_PLACEHOLDER}")
+        };
+        let frames = enc.drain(true);
+        assert_eq!(
+            frames,
+            vec![StreamFrame::Viewport {
+                rows: vec![
+                    expected_begin,
+                    REDACTION_PLACEHOLDER.to_owned(),
+                    REDACTION_PLACEHOLDER.to_owned(),
+                    format!("clean-after-{label}"),
+                ],
+            }],
+            "case `{label}` viewport"
+        );
+
+        let mut evict_enc = PaintEncoder::new(100, 3, redactor.clone()).unwrap();
+        let mut overcap = Vec::with_capacity(STREAM_HISTORY_LIMIT + 8);
+        overcap.push(begin_row.to_owned());
+        for idx in 1..(STREAM_HISTORY_LIMIT + 8) {
+            overcap.push(format!("MIIEpAIBAAKCAQEAtrickyEvict_{label}_{idx}"));
+        }
+        evict_enc
+            .push(PresentedFrame {
+                columns: 100,
+                rows: 3,
+                history: overcap,
+                viewport: vec![
+                    format!("MIIEpAIBAAKCAQEAtrickyEvictVp_{label}"),
+                    end_row.to_owned(),
+                    format!("evict-clean-{label}"),
+                ],
+                reset: false,
+                alt: false,
+            })
+            .unwrap();
+        let evict_frames = evict_enc.drain(true);
+        match &evict_frames[0] {
+            StreamFrame::History { rows } => {
+                assert_eq!(rows.len(), STREAM_HISTORY_LIMIT);
+                for row in &rows[1..] {
+                    assert_eq!(row, REDACTION_PLACEHOLDER, "case `{label}` evicted history");
+                }
+            }
+            other => panic!("case `{label}` expected history, got {other:?}"),
+        }
+        assert_eq!(
+            evict_frames[1],
+            StreamFrame::Viewport {
+                rows: vec![
+                    REDACTION_PLACEHOLDER.to_owned(),
+                    REDACTION_PLACEHOLDER.to_owned(),
+                    format!("evict-clean-{label}"),
+                ],
+            },
+            "case `{label}` evicted viewport"
+        );
+    }
+
+    // Doubled ESC before a secret OSC 8 link must not leak the secret URI into visible output.
+    let doubled_osc8 =
+        "\x1b\x1b]8;;https://app.example.com/?token=doubled_esc_secret_999\x1b\\link\x1b]8;;\x1b\\";
+    let normalized_osc8 = normalize_stream_row(doubled_osc8);
+    assert!(!normalized_osc8.contains("doubled_esc_secret_999"));
+    assert!(normalized_osc8.contains("link"));
+
+    // 2. Image + non-PEM secrets on the same row emit REDACTION_PLACEHOLDER and do not leak or
+    // leave PEM state open for subsequent clean rows.
+    let mut secret_enc = PaintEncoder::new(100, 6, redactor.clone()).unwrap();
+    secret_enc
+        .push(PresentedFrame {
+            columns: 100,
+            rows: 6,
+            history: Vec::new(),
+            viewport: vec![
+                "\x1b_Ga=T,f=100;IMG1\x1b\\key sk-live-img-secret-999999".to_owned(),
+                "\x1b]1337;File=inline=1:IMG2\x07token ghp_imgSecretToken1234567890".to_owned(),
+                "\x1bP0;1q#0\x1b\\Authorization: Bearer img_bearer_secret_888".to_owned(),
+                format!("\u{10eeee}literal {registered_literal}"),
+                "clean-after-image-secrets".to_owned(),
+                "\x1b_Ga=T,f=100;BENIGN\x1b\\".to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    let secret_frames = secret_enc.drain(true);
+    assert_eq!(
+        secret_frames,
+        vec![StreamFrame::Viewport {
+            rows: vec![
+                REDACTION_PLACEHOLDER.to_owned(),
+                REDACTION_PLACEHOLDER.to_owned(),
+                REDACTION_PLACEHOLDER.to_owned(),
+                REDACTION_PLACEHOLDER.to_owned(),
+                "clean-after-image-secrets".to_owned(),
+                "[image]".to_owned(),
+            ],
+        }]
+    );
+
+    // 3. Single-row BEGIN + image + END emits REDACTION_PLACEHOLDER without leaving PEM open.
+    let mut inline_pem_enc = PaintEncoder::new(120, 4, redactor.clone()).unwrap();
+    inline_pem_enc
+        .push(PresentedFrame {
+            columns: 120,
+            rows: 4,
+            history: Vec::new(),
+            viewport: vec![
+                "-----BEGIN RSA PRIVATE KEY-----\x1b_Ga=T,f=100;MID\x1b\\MIIEinlineBody-----END RSA PRIVATE KEY-----"
+                    .to_owned(),
+                "\x1b]1337;File=inline=1:ONE\x07-----BEGIN EC PRIVATE KEY-----MHcBody-----END EC PRIVATE KEY-----"
+                    .to_owned(),
+                "clean-after-single-row-image-pem".to_owned(),
+                "\x1bP0;1q#0\x1b\\".to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    let inline_frames = inline_pem_enc.drain(true);
+    assert_eq!(
+        inline_frames,
+        vec![StreamFrame::Viewport {
+            rows: vec![
+                REDACTION_PLACEHOLDER.to_owned(),
+                REDACTION_PLACEHOLDER.to_owned(),
+                "clean-after-single-row-image-pem".to_owned(),
+                "[image]".to_owned(),
+            ],
+        }]
+    );
+
+    // 4. Repaint cache transition: clean image row cached as `[image]` on frame 1 must NEVER be
+    // served from `row_cache` when a subsequent frame enters PEM (via history or viewport).
+    let cached_img = "\x1b_Ga=T,f=100;CACHED_IMG\x1b\\";
+    let mut cache_enc = PaintEncoder::new(100, 2, redactor).unwrap();
+    cache_enc
+        .push(PresentedFrame {
+            columns: 100,
+            rows: 2,
+            history: Vec::new(),
+            viewport: vec!["clean-header".to_owned(), cached_img.to_owned()],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    assert_eq!(
+        cache_enc.drain(true),
+        vec![StreamFrame::Viewport {
+            rows: vec!["clean-header".to_owned(), "[image]".to_owned()],
+        }]
+    );
+
+    // Enter PEM via history -> cached_img must emit REDACTION_PLACEHOLDER, not stale `[image]`.
+    cache_enc
+        .push(PresentedFrame {
+            columns: 100,
+            rows: 2,
+            history: vec!["\x1bP0;1q#0\x1b\\-----BEGIN PRIVATE KEY-----".to_owned()],
+            viewport: vec!["clean-header".to_owned(), cached_img.to_owned()],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    let hist_pem_frames = cache_enc.drain(true);
+    assert_eq!(
+        hist_pem_frames,
+        vec![
+            StreamFrame::History {
+                rows: vec![REDACTION_PLACEHOLDER.to_owned()],
+            },
+            StreamFrame::Viewport {
+                rows: vec![
+                    REDACTION_PLACEHOLDER.to_owned(),
+                    REDACTION_PLACEHOLDER.to_owned(),
+                ],
+            },
+        ]
+    );
+
+    // Close history PEM, then enter PEM via viewport row 0 -> row 1 (cached_img) must still emit
+    // REDACTION_PLACEHOLDER, not stale `[image]`.
+    cache_enc
+        .push(PresentedFrame {
+            columns: 100,
+            rows: 2,
+            history: vec!["\u{10eeee}-----END PRIVATE KEY-----".to_owned()],
+            viewport: vec![
+                "\x1b]1337;File=inline=1:OPEN\x07-----BEGIN EC PRIVATE KEY-----".to_owned(),
+                cached_img.to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    let vp_pem_frames = cache_enc.drain(true);
+    assert_eq!(
+        vp_pem_frames,
+        vec![StreamFrame::History {
+            rows: vec![REDACTION_PLACEHOLDER.to_owned()],
+        }]
+    );
+
+    // Return to clean state -> cached_img renders as `[image]` again.
+    cache_enc
+        .push(PresentedFrame {
+            columns: 100,
+            rows: 2,
+            history: Vec::new(),
+            viewport: vec!["clean-header".to_owned(), cached_img.to_owned()],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    assert_eq!(
+        cache_enc.drain(true),
+        vec![StreamFrame::Viewport {
+            rows: vec!["clean-header".to_owned(), "[image]".to_owned()],
+        }]
+    );
+}
+
+#[test]
+fn stream_mux_host_and_recording_redact_with_track_patch_pem_effects_across_history_sparse_ooo_and_resize()
+ {
+    let redactor = StreamRedactor::with_builtin_rules().unwrap();
+
+    // 1. StreamMuxHost: History->Patch(row>=1), sparse Patch, out-of-order Patch, and Resize.
+    let mut host = StreamMuxHost::new("Patch PEM effects", redactor.clone()).unwrap();
+    let hello = serde_json::to_vec(&StreamSessionFrame::Hello {
+        proto: STREAM_LOCAL_PROTO,
+        session_id: "sess-patch-pem".to_owned(),
+        title: "patch-pem".to_owned(),
+        cols: 80,
+        rows: 4,
+    })
+    .unwrap();
+    host.ingest_local_line(1, &hello).unwrap();
+
+    // Seed clean 4-row viewport.
+    let clean_vp = serde_json::to_vec(&StreamSessionFrame::Viewport {
+        rows: vec![
+            "row0".to_owned(),
+            "row1".to_owned(),
+            "row2".to_owned(),
+            "row3".to_owned(),
+        ],
+    })
+    .unwrap();
+    host.ingest_local_line(1, &clean_vp).unwrap();
+
+    // Case A: History opens PEM with Kitty+BEGIN, then Patch touches row 1 (not row 0).
+    let hist_open = serde_json::to_vec(&StreamSessionFrame::History {
+        rows: vec!["\x1b_Ga=T,f=100;HIST\x1b\\-----BEGIN RSA PRIVATE KEY-----".to_owned()],
+    })
+    .unwrap();
+    host.ingest_local_line(1, &hist_open).unwrap();
+
+    let patch_after_hist = serde_json::to_vec(&StreamSessionFrame::Patch {
+        ops: vec![(1, "MIIEpAIBAAKCAQEAhistPatchRow1Secret".to_owned())],
+        rows: 4,
+    })
+    .unwrap();
+    host.ingest_local_line(1, &patch_after_hist).unwrap();
+    assert_eq!(
+        host.pane_screen(1).unwrap().viewport[1],
+        REDACTION_PLACEHOLDER
+    );
+
+    // Close history PEM with iTerm2+END -> row 1 patch is clean again.
+    let hist_close = serde_json::to_vec(&StreamSessionFrame::History {
+        rows: vec!["\x1b]1337;File=inline=1:HEND\x07-----END RSA PRIVATE KEY-----".to_owned()],
+    })
+    .unwrap();
+    host.ingest_local_line(1, &hist_close).unwrap();
+
+    let patch_clean_again = serde_json::to_vec(&StreamSessionFrame::Patch {
+        ops: vec![(1, "row1-clean-after-hist-end".to_owned())],
+        rows: 4,
+    })
+    .unwrap();
+    host.ingest_local_line(1, &patch_clean_again).unwrap();
+    assert_eq!(
+        host.pane_screen(1).unwrap().viewport[1],
+        "row1-clean-after-hist-end"
+    );
+
+    // Case B: Sparse Patch sets row 0 = Sixel+BEGIN and row 2 = body while leaving row 1 untouched.
+    let sparse_patch = serde_json::to_vec(&StreamSessionFrame::Patch {
+        ops: vec![
+            (
+                0,
+                "\x1bP0;1q#0\x1b\\-----BEGIN EC PRIVATE KEY-----".to_owned(),
+            ),
+            (2, "MHcCAQEEIsparsePatchRow2Secret".to_owned()),
+        ],
+        rows: 4,
+    })
+    .unwrap();
+    host.ingest_local_line(1, &sparse_patch).unwrap();
+    assert_eq!(
+        host.pane_screen(1).unwrap().viewport[0],
+        REDACTION_PLACEHOLDER
+    );
+    assert_eq!(
+        host.pane_screen(1).unwrap().viewport[2],
+        REDACTION_PLACEHOLDER
+    );
+
+    // Clear row 0 and check Case C: Out-of-order Patch ops [(3, clean), (1, body), (2, END), (0, BEGIN)].
+    let ooo_patch = serde_json::to_vec(&StreamSessionFrame::Patch {
+        ops: vec![
+            (3, "ooo-clean-row3".to_owned()),
+            (1, "b3BlbnNzaC1rZXktdjEoooPatchRow1Secret".to_owned()),
+            (2, "\u{10eeee}-----END OPENSSH PRIVATE KEY-----".to_owned()),
+            (
+                0,
+                "\x1b\u{10eeee}-----BEGIN OPENSSH PRIVATE KEY-----".to_owned(),
+            ),
+        ],
+        rows: 4,
+    })
+    .unwrap();
+    host.ingest_local_line(1, &ooo_patch).unwrap();
+    let ooo_screen = host.pane_screen(1).unwrap();
+    assert_eq!(ooo_screen.viewport[0], REDACTION_PLACEHOLDER);
+    assert_eq!(ooo_screen.viewport[1], REDACTION_PLACEHOLDER);
+    assert_eq!(ooo_screen.viewport[2], REDACTION_PLACEHOLDER);
+    assert_eq!(ooo_screen.viewport[3], "ooo-clean-row3");
+
+    // Case D: Resize shrinks away a PEM-opening row 3, then grows to 5 rows; patching row 4 must
+    // not inherit stale Open effect from the truncated row 3.
+    let vp_row3_open = serde_json::to_vec(&StreamSessionFrame::Viewport {
+        rows: vec![
+            "safe0".to_owned(),
+            "safe1".to_owned(),
+            "safe2".to_owned(),
+            "\x1b_Ga=T,f=100;R3\x1b\\-----BEGIN PRIVATE KEY-----".to_owned(),
+        ],
+    })
+    .unwrap();
+    host.ingest_local_line(1, &vp_row3_open).unwrap();
+    let shrink = serde_json::to_vec(&StreamSessionFrame::Resize { cols: 80, rows: 2 }).unwrap();
+    host.ingest_local_line(1, &shrink).unwrap();
+    let grow = serde_json::to_vec(&StreamSessionFrame::Resize { cols: 80, rows: 5 }).unwrap();
+    host.ingest_local_line(1, &grow).unwrap();
+    let patch_row4 = serde_json::to_vec(&StreamSessionFrame::Patch {
+        ops: vec![(4, "clean-row4-after-resize".to_owned())],
+        rows: 5,
+    })
+    .unwrap();
+    host.ingest_local_line(1, &patch_row4).unwrap();
+    assert_eq!(
+        host.pane_screen(1).unwrap().viewport[4],
+        "clean-row4-after-resize"
+    );
+
+    let replay_json = serde_json::to_string(&host.replay_frames()).unwrap();
+    assert!(!replay_json.contains("histPatchRow1Secret"));
+    assert!(!replay_json.contains("sparsePatchRow2Secret"));
+    assert!(!replay_json.contains("oooPatchRow1Secret"));
+
+    // 2. Recording::redact_with across History->Patch, sparse Patch, out-of-order Patch (preserving
+    // original op order), Resize, and single-ESC UTF-8 / doubled-ESC inputs.
+    let raw_rec = parse_recording(concat!(
+        r#"{"ompcast":1,"cols":80,"rows":4,"title":"patch-pem","createdAt":"2026-12-28T00:00:00Z"}"#,
+        "\n",
+        r#"[0,{"t":"viewport","rows":["r0","r1","r2","r3"]}]"#,
+        "\n",
+        r#"[10,{"t":"history","rows":["\u001b\u001b_Ga=T,f=100;H\u001b\\-----BEGIN PRIVATE KEY-----"]}]"#,
+        "\n",
+        r#"[20,{"t":"patch","ops":[[2,"MIIErecHistPatchRow2Secret"]],"rows":4}]"#,
+        "\n",
+        r#"[30,{"t":"history","rows":["\u001b\udbfb\udeee-----END PRIVATE KEY-----"]}]"#,
+        "\n",
+        r#"[40,{"t":"patch","ops":[[0,"\u001bP0;1q#0\u001b\\-----BEGIN EC PRIVATE KEY-----"],[2,"MHcRecSparseRow2Secret"]],"rows":4}]"#,
+        "\n",
+        r#"[50,{"t":"patch","ops":[[3,"rec-ooo-clean"],[1,"MIIErecOooRow1Secret"],[2,"\u001b]1337;File=inline=1:E\u0007-----END RSA PRIVATE KEY-----"],[0,"\u001b│-----BEGIN RSA PRIVATE KEY-----"]],"rows":4}]"#,
+        "\n"
+    ))
+    .unwrap();
+    let scrubbed = raw_rec.redact_with(&redactor);
+    // Out-of-order Patch preserves the caller's original op order while redacting row 1.
+    assert_eq!(
+        scrubbed.events[5].frame,
+        StreamFrame::Patch {
+            ops: vec![
+                (3, "rec-ooo-clean".to_owned()),
+                (1, REDACTION_PLACEHOLDER.to_owned()),
+                (2, REDACTION_PLACEHOLDER.to_owned()),
+                (0, format!("│{REDACTION_PLACEHOLDER}")),
+            ],
+            rows: 4,
+        }
+    );
+    let ndjson = scrubbed.to_ndjson().unwrap();
+    for forbidden in [
+        "recHistPatchRow2Secret",
+        "recSparseRow2Secret",
+        "recOooRow1Secret",
+        "BEGIN PRIVATE KEY",
+        "BEGIN EC PRIVATE KEY",
+        "BEGIN RSA PRIVATE KEY",
+    ] {
+        assert!(!ndjson.contains(forbidden), "leaked `{forbidden}`");
+    }
+    assert!(ndjson.contains("rec-ooo-clean"));
+}
