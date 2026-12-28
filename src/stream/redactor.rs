@@ -17,10 +17,10 @@ use regex::Regex;
 use crate::{
     LiveError,
     scrub::{
-        collect_builtin_secret_spans, osc8_payload_has_secret, replace_merged_spans,
+        WRAP_MARK, collect_builtin_secret_spans, osc8_payload_has_secret, replace_merged_spans,
         strip_ansi_sequences,
     },
-    stream::protocol::StreamRow,
+    stream::{protocol::StreamRow, row_redaction::WrappedLine},
 };
 
 /// Irreversible placeholder emitted in place of redacted secret spans.
@@ -64,14 +64,94 @@ struct TrackedLiteral {
     prefix: String,
 }
 
+/// Registered secrets that are found from their first characters on, even while incomplete.
+#[derive(Clone, Default)]
+struct TrackedLiterals {
+    literals: Vec<TrackedLiteral>,
+    /// Matches any [`TrackedLiteral::prefix`], so that text without one skips the search for each.
+    prefixes: Option<Regex>,
+}
+
+impl TrackedLiterals {
+    fn new(secrets: impl IntoIterator<Item = String>) -> Result<Self, LiveError> {
+        let literals: Vec<TrackedLiteral> = secrets
+            .into_iter()
+            .map(|value| TrackedLiteral {
+                prefix: value.chars().take(MIN_TYPED_PREFIX_BYTES).collect(),
+                value,
+            })
+            .filter(|tracked| tracked.prefix.len() >= MIN_TYPED_PREFIX_BYTES)
+            .collect();
+        let prefixes = if literals.is_empty() {
+            None
+        } else {
+            let escaped: Vec<String> = literals
+                .iter()
+                .map(|tracked| regex::escape(&tracked.prefix))
+                .collect();
+            Some(compile_regex(&escaped.join("|"))?)
+        };
+        Ok(Self { literals, prefixes })
+    }
+
+    fn collect_spans(&self, plain: &str, spans: &mut Vec<(usize, usize)>) {
+        if !self
+            .prefixes
+            .as_ref()
+            .is_some_and(|prefixes| prefixes.is_match(plain))
+        {
+            return;
+        }
+        let plain_bytes = plain.as_bytes();
+        for tracked in &self.literals {
+            let secret_bytes = tracked.value.as_bytes();
+            let prefix_len = tracked.prefix.len();
+            let mut search_from = 0usize;
+            while let Some(tail) = plain.get(search_from..) {
+                let Some(rel) = tail.find(&tracked.prefix) else {
+                    break;
+                };
+                let Some(start) = search_from.checked_add(rel) else {
+                    break;
+                };
+                let mut matched_len = prefix_len;
+                while matched_len < secret_bytes.len() {
+                    let Some(plain_idx) = start.checked_add(matched_len) else {
+                        break;
+                    };
+                    if plain_bytes.get(plain_idx) != secret_bytes.get(matched_len) {
+                        break;
+                    }
+                    matched_len = matched_len.saturating_add(1);
+                }
+                let mut end = start.saturating_add(matched_len).min(plain.len());
+                while end < plain.len() && !plain.is_char_boundary(end) {
+                    end = end.saturating_add(1);
+                }
+                if start < end {
+                    spans.push((start, end));
+                }
+                let step = tail
+                    .get(rel..)
+                    .and_then(|rest| rest.chars().next())
+                    .map_or(1, char::len_utf8);
+                let Some(next) = start.checked_add(step) else {
+                    break;
+                };
+                search_from = next;
+            }
+        }
+    }
+}
+
 /// Irreversible, conservative redactor combining `oms-redaction-kernel` verified literal
 /// redaction with built-in credential and multi-line PEM private-key scanners (`CS-55`).
 #[derive(Clone)]
 pub struct StreamRedactor {
     kernel: VerifiedMultiLiteralRedactor,
-    tracked_literals: Vec<TrackedLiteral>,
-    /// Matches any [`TrackedLiteral::prefix`], so that text without one skips the search for each.
-    tracked_prefixes: Option<Regex>,
+    tracked_literals: TrackedLiterals,
+    /// The registered secrets that contain whitespace, without it: a wrap may swallow a space.
+    squeezed_literals: TrackedLiterals,
     extra_regexes: Vec<Regex>,
 }
 
@@ -113,7 +193,6 @@ impl StreamRedactor {
         }
 
         let mut rules = Vec::new();
-        let mut tracked_literals = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
 
         for secret in config.literal_secrets {
@@ -134,25 +213,16 @@ impl StreamRedactor {
                 secret.as_bytes().to_vec(),
                 REDACTION_PLACEHOLDER.as_bytes().to_vec(),
             ));
-            let prefix: String = secret.chars().take(MIN_TYPED_PREFIX_BYTES).collect();
-            if prefix.len() >= MIN_TYPED_PREFIX_BYTES {
-                tracked_literals.push(TrackedLiteral {
-                    value: secret,
-                    prefix,
-                });
-            }
         }
 
         let kernel = VerifiedMultiLiteralRedactor::new(rules, MAX_REDACTION_PATTERN_BYTES)?;
-        let tracked_prefixes = if tracked_literals.is_empty() {
-            None
-        } else {
-            let prefixes: Vec<String> = tracked_literals
-                .iter()
-                .map(|tracked| regex::escape(&tracked.prefix))
-                .collect();
-            Some(compile_regex(&prefixes.join("|"))?)
-        };
+        let squeezed_literals = TrackedLiterals::new(
+            seen.iter()
+                .filter(|secret| secret.contains(char::is_whitespace))
+                .map(|secret| secret.split_whitespace().collect::<String>())
+                .filter(|squeezed| squeezed.len() >= MIN_PLAIN_SECRET_BYTES),
+        )?;
+        let tracked_literals = TrackedLiterals::new(seen)?;
 
         let mut extra_regexes = Vec::with_capacity(config.extra_patterns.len());
         for pattern in config.extra_patterns {
@@ -174,7 +244,7 @@ impl StreamRedactor {
         Ok(Self {
             kernel,
             tracked_literals,
-            tracked_prefixes,
+            squeezed_literals,
             extra_regexes,
         })
     }
@@ -256,6 +326,44 @@ impl StreamRedactor {
     pub(crate) fn collect_sensitive_spans(&self, plain: &str) -> Vec<(usize, usize)> {
         let mut spans = collect_builtin_secret_spans(plain);
 
+        self.collect_extra_spans(plain, &mut spans);
+        self.tracked_literals.collect_spans(plain, &mut spans);
+        spans
+    }
+
+    /// Collect the spans of `line.marked` that hold secrets, whichever wraps of it stand for a
+    /// space and whichever for nothing.
+    pub(crate) fn collect_wrapped_spans(&self, line: &WrappedLine) -> Vec<(usize, usize)> {
+        let mut spans = collect_builtin_secret_spans(&line.marked);
+        spans.extend(
+            self.collect_sensitive_spans(&line.tight)
+                .into_iter()
+                .map(|span| line.span_in_marked(span)),
+        );
+        if !self.extra_regexes.is_empty() {
+            // As long as `marked`, so that the spans need no mapping.
+            self.collect_extra_spans(&line.marked.replace(WRAP_MARK, " "), &mut spans);
+        }
+        if self.squeezed_literals.prefixes.is_some() {
+            let mut squeezed = String::with_capacity(line.marked.len());
+            let mut positions = Vec::with_capacity(line.marked.len());
+            for (index, ch) in line.marked.char_indices() {
+                if ch != WRAP_MARK && !ch.is_whitespace() {
+                    squeezed.push(ch);
+                    positions.extend((index..).take(ch.len_utf8()));
+                }
+            }
+            let mut found = Vec::new();
+            self.squeezed_literals.collect_spans(&squeezed, &mut found);
+            spans.extend(found.into_iter().filter_map(|(start, end)| {
+                let last = *positions.get(end.checked_sub(1)?)?;
+                Some((*positions.get(start)?, last.saturating_add(1)))
+            }));
+        }
+        spans
+    }
+
+    fn collect_extra_spans(&self, plain: &str, spans: &mut Vec<(usize, usize)>) {
         for regex in &self.extra_regexes {
             for matched in regex.find_iter(plain) {
                 if matched.start() < matched.end() {
@@ -263,57 +371,6 @@ impl StreamRedactor {
                 }
             }
         }
-
-        if !self
-            .tracked_prefixes
-            .as_ref()
-            .is_some_and(|prefixes| prefixes.is_match(plain))
-        {
-            return spans;
-        }
-
-        // Catch partially typed registered literal secrets once MIN_TYPED_PREFIX_BYTES match.
-        let plain_bytes = plain.as_bytes();
-        for tracked in &self.tracked_literals {
-            let secret_bytes = tracked.value.as_bytes();
-            let prefix_len = tracked.prefix.len();
-            let mut search_from = 0usize;
-            while let Some(tail) = plain.get(search_from..) {
-                let Some(rel) = tail.find(&tracked.prefix) else {
-                    break;
-                };
-                let Some(start) = search_from.checked_add(rel) else {
-                    break;
-                };
-                let mut matched_len = prefix_len;
-                while matched_len < secret_bytes.len() {
-                    let Some(plain_idx) = start.checked_add(matched_len) else {
-                        break;
-                    };
-                    if plain_bytes.get(plain_idx) != secret_bytes.get(matched_len) {
-                        break;
-                    }
-                    matched_len = matched_len.saturating_add(1);
-                }
-                let mut end = start.saturating_add(matched_len).min(plain.len());
-                while end < plain.len() && !plain.is_char_boundary(end) {
-                    end = end.saturating_add(1);
-                }
-                if start < end {
-                    spans.push((start, end));
-                }
-                let step = tail
-                    .get(rel..)
-                    .and_then(|rest| rest.chars().next())
-                    .map_or(1, char::len_utf8);
-                let Some(next) = start.checked_add(step) else {
-                    break;
-                };
-                search_from = next;
-            }
-        }
-
-        spans
     }
 
     fn strip_secret_osc8_sequences(&self, row: &str) -> String {

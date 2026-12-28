@@ -165,6 +165,21 @@ async fn the_microphone_closes_when_the_server_ends_the_session() {
 }
 
 #[tokio::test]
+async fn the_microphone_closes_when_the_transport_goes_away() {
+    let (mut controller, ports) = started(Ports::default()).await;
+    ports.take_calls();
+
+    drop(ports.events.lock().unwrap().take());
+    assert_eq!(controller.next_event().await.unwrap(), None);
+    assert_eq!(controller.state(), LiveVoiceState::Error);
+    assert_eq!(ports.take_calls(), ["mic close"]);
+
+    controller.stop(true).await.unwrap();
+    assert_eq!(controller.state(), LiveVoiceState::Stopped);
+    assert_eq!(ports.take_calls(), ["close call-1"]);
+}
+
+#[tokio::test]
 async fn stop_releases_the_microphone_after_a_directly_handled_session_end() {
     let (mut controller, ports) = started(Ports::default()).await;
     ports.take_calls();

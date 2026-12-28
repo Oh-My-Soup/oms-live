@@ -475,13 +475,20 @@ impl LiveVoiceController {
     }
 
     /// Receive the next inbound [`LiveProtocolEvent`] from the transport and process it, closing
-    /// the microphone as soon as the server ends the session or reports an error.
+    /// the microphone as soon as the server ends the session or reports an error, or the transport
+    /// goes away. Returns `None` once there is no transport to receive from.
     pub async fn next_event(&mut self) -> Result<Option<Vec<VoiceSessionCommand>>, LiveError> {
         let event = match self.event_rx.as_mut() {
             Some(rx) => rx.recv().await,
             None => return Ok(None),
         };
         let Some(event) = event else {
+            // Gone without a final `SessionClosed`.
+            self.event_rx = None;
+            if !matches!(self.state, LiveVoiceState::Stopped | LiveVoiceState::Error) {
+                self.state = LiveVoiceState::Error;
+            }
+            self.close_audio().await?;
             return Ok(None);
         };
         let handled = self.handle_protocol_event(event);

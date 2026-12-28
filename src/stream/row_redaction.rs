@@ -9,8 +9,8 @@ use std::{collections::BTreeMap, fmt};
 
 use crate::{
     scrub::{
-        first_pem_private_key_end_start, last_pem_private_key_begin_end,
-        last_pem_private_key_end_end, strip_ansi_sequences,
+        WRAP_MARK, first_pem_private_key_end_start, last_pem_private_key_begin_end,
+        last_pem_private_key_end_end, merge_spans, strip_ansi_sequences,
     },
     stream::{
         paint_encoder::normalize_rows,
@@ -30,7 +30,7 @@ const WRAP_MARGIN_COLS: usize = 4;
 const MAX_WRAPPED_TAIL_BYTES: usize = 2 * MAX_REDACTION_PATTERN_BYTES;
 
 /// Consecutive prose lines after which an open PEM block counts as a mere mention of the marker.
-/// A real key has at most two header lines before its body.
+/// Armor headers such as `Version: 1` are not prose.
 const PEM_PROSE_LINES_TO_CLOSE: u8 = 3;
 
 /// Minimum length of a line that is recognized as a private-key body without any marker.
@@ -117,6 +117,42 @@ impl PlainRow {
 
     fn content(&self) -> &str {
         self.text.get(self.start..self.end).unwrap_or_default()
+    }
+}
+
+/// The rows of one logical line, with and without a [`WRAP_MARK`] at each wrap.
+pub(crate) struct WrappedLine {
+    pub(crate) marked: String,
+    pub(crate) tight: String,
+    /// Offset in `tight` of each mark.
+    marks: Vec<usize>,
+}
+
+impl WrappedLine {
+    fn new(marked: String) -> Self {
+        let mut tight = String::with_capacity(marked.len());
+        let mut marks = Vec::new();
+        for (index, part) in marked.split(WRAP_MARK).enumerate() {
+            if index > 0 {
+                marks.push(tight.len());
+            }
+            tight.push_str(part);
+        }
+        Self {
+            marked,
+            tight,
+            marks,
+        }
+    }
+
+    /// Map a non-empty span of `tight` to `marked`.
+    pub(crate) fn span_in_marked(&self, (start, end): (usize, usize)) -> (usize, usize) {
+        let before_start = self.marks.partition_point(|&mark| mark <= start);
+        let before_end = self.marks.partition_point(|&mark| mark < end);
+        (
+            start.saturating_add(before_start),
+            end.saturating_add(before_end),
+        )
     }
 }
 
@@ -243,23 +279,27 @@ fn scan_logical_line(
     redactor: &StreamRedactor,
     carry: &mut RowCarry,
 ) -> LineScan {
-    let mut joined = std::mem::take(&mut carry.wrapped_tail);
-    let tail_len = joined.len();
+    let tail = std::mem::take(&mut carry.wrapped_tail);
+    let tail_len = tail.split(WRAP_MARK).map(str::len).sum::<usize>();
+    let mut marked = tail.clone();
     let mut offsets = Vec::with_capacity(rows.len());
-    for row in rows {
-        offsets.push(joined.len());
-        joined.push_str(row.content());
+    for (index, row) in rows.iter().enumerate() {
+        if index > 0 || !tail.is_empty() {
+            marked.push(WRAP_MARK);
+        }
+        offsets.push(marked.len());
+        marked.push_str(row.content());
     }
-    let line = strip_gutter(joined.get(tail_len..).unwrap_or_default());
+    let joined = WrappedLine::new(marked);
+    let line = strip_gutter(joined.tight.get(tail_len..).unwrap_or_default());
 
     let was_in_pem = carry.in_pem;
-    let effect = PemEffect::of(&joined);
-    let key_body = is_key_body(line)
-        || rows
-            .iter()
-            .any(|row| is_key_body(strip_gutter(row.content())))
-        || (carry.in_key_body && is_key_tail(line));
-    let whole = was_in_pem || key_body;
+    let effect = PemEffect::of(&joined.tight);
+    let key_rows = if carry.in_key_body && is_key_tail(line) {
+        vec![true; rows.len()]
+    } else {
+        find_key_rows(&tail, rows)
+    };
 
     match effect {
         PemEffect::Open => {
@@ -273,7 +313,7 @@ fn scan_logical_line(
         PemEffect::PassThrough if was_in_pem => {
             if is_base64(line) || has_key_word(line) {
                 carry.pem_prose_lines = 0;
-            } else if line.split_whitespace().nth(1).is_some() {
+            } else if line.split_whitespace().nth(1).is_some() && !is_armor_header(line) {
                 carry.pem_prose_lines = carry.pem_prose_lines.saturating_add(1);
                 if carry.pem_prose_lines >= PEM_PROSE_LINES_TO_CLOSE {
                     carry.in_pem = false;
@@ -283,21 +323,29 @@ fn scan_logical_line(
         }
         PemEffect::PassThrough => {}
     }
-    carry.in_key_body = key_body && effect == PemEffect::PassThrough;
+    carry.in_key_body = key_rows.last() == Some(&true) && effect == PemEffect::PassThrough;
 
     let mut spans = Vec::new();
-    if !whole {
+    if !was_in_pem {
         // `redact_plain_row` scans each row by itself; only a joined line needs a scan here.
-        if rows.len() > 1 || tail_len > 0 {
-            spans = redactor.collect_sensitive_spans(&joined);
+        if rows.len() > 1 || !tail.is_empty() {
+            spans = redactor.collect_wrapped_spans(&joined);
         }
-        spans.extend(orphan_key_tail(&joined));
+        spans.extend(orphan_key_tail(&joined.tight).map(|span| joined.span_in_marked(span)));
     }
-    for ((row, verdict), &offset) in rows.iter().zip(verdicts).zip(&offsets) {
-        verdict.whole = whole;
+    let spans = merge_spans(spans);
+    let mut next_span = 0usize;
+    for (((row, verdict), &offset), &key_row) in
+        rows.iter().zip(verdicts).zip(&offsets).zip(&key_rows)
+    {
+        verdict.whole = was_in_pem || key_row;
         verdict.opens_pem = effect == PemEffect::Open;
         let row_end = offset.saturating_add(row.content().len());
-        for &(span_start, span_end) in &spans {
+        // Rows and merged spans are both in order, so one pass over each is enough.
+        while let Some(&(span_start, span_end)) = spans.get(next_span) {
+            if span_start >= row_end {
+                break;
+            }
             let from = span_start.max(offset);
             let to = span_end.min(row_end);
             if from < to {
@@ -305,6 +353,10 @@ fn scan_logical_line(
                     |position: usize| position.saturating_sub(offset).saturating_add(row.start);
                 verdict.spans.push((shift(from), shift(to)));
             }
+            if span_end > row_end {
+                break;
+            }
+            next_span = next_span.saturating_add(1);
         }
     }
 
@@ -312,17 +364,97 @@ fn scan_logical_line(
         is_base64: is_base64(line),
         orphan_end: !was_in_pem
             && effect == PemEffect::Close
-            && last_pem_private_key_begin_end(&joined).is_none(),
+            && last_pem_private_key_begin_end(&joined.tight).is_none(),
     };
     if rows.last().is_some_and(|row| row.wraps) {
-        let mut cut = joined.len().saturating_sub(MAX_WRAPPED_TAIL_BYTES);
-        while !joined.is_char_boundary(cut) {
+        let mut unfinished = joined.marked;
+        let mut cut = unfinished.len().saturating_sub(MAX_WRAPPED_TAIL_BYTES);
+        while !unfinished.is_char_boundary(cut) {
             cut = cut.saturating_add(1);
         }
-        joined.drain(..cut);
-        carry.wrapped_tail = joined;
+        unfinished.drain(..cut);
+        carry.wrapped_tail = unfinished;
     }
     scan
+}
+
+/// Find the rows that belong to a private-key body. A narrow terminal breaks each line of a key
+/// into rows that are too short to be recognized alone, so neighboring rows of base64 count
+/// together. `tail` holds the earlier rows of the same logical line.
+fn find_key_rows(tail: &str, rows: &[PlainRow]) -> Vec<bool> {
+    let mut key_rows = vec![false; rows.len()];
+    let mut run = KeyRun::default();
+    let mut run_start = 0usize;
+    let mut padded = false;
+    let parts = tail.split(WRAP_MARK).map(|part| (None, part)).chain(
+        rows.iter()
+            .enumerate()
+            .map(|(index, row)| (Some(index), row.content())),
+    );
+    for (row, part) in parts {
+        let row_end = row.map_or(0, |index| index.saturating_add(1));
+        let body = if is_base64(part) {
+            part
+        } else {
+            strip_gutter(part)
+        };
+        if !is_base64(body) {
+            run = KeyRun::default();
+            run_start = row_end;
+            padded = false;
+            continue;
+        }
+        if padded {
+            run = KeyRun::default();
+            run_start = row.unwrap_or(0);
+        }
+        padded = body.ends_with('=');
+        run.push(body);
+        let mut alone = KeyRun::default();
+        alone.push(body);
+        if run.is_key_body() || alone.is_key_body() {
+            for key_row in key_rows.get_mut(run_start..row_end).unwrap_or_default() {
+                *key_row = true;
+            }
+            run_start = row_end;
+        }
+    }
+    key_rows
+}
+
+/// What tells a run of base64 apart from other text without spaces.
+#[derive(Default)]
+struct KeyRun {
+    len: usize,
+    slashes: usize,
+    has_upper: bool,
+    has_lower: bool,
+    has_digit: bool,
+}
+
+impl KeyRun {
+    fn push(&mut self, body: &str) {
+        self.len = self.len.saturating_add(body.len());
+        for byte in body.bytes() {
+            match byte {
+                b'A'..=b'Z' => self.has_upper = true,
+                b'a'..=b'z' => self.has_lower = true,
+                b'0'..=b'9' => self.has_digit = true,
+                b'/' => self.slashes = self.slashes.saturating_add(1),
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether the run is long enough for a line of a key. Hex digests lack mixed case, and paths
+    /// have far more slashes than base64.
+    fn is_key_body(&self) -> bool {
+        self.len >= MIN_KEY_BODY_CHARS
+            && self.has_upper
+            && self.has_lower
+            && self.has_digit
+            && self.slashes < self.len / 8
+    }
 }
 
 /// Span of the key material directly in front of the first `END ... PRIVATE KEY` marker of `line`.
@@ -372,19 +504,20 @@ fn is_base64(line: &str) -> bool {
     !body.is_empty() && body.chars().all(is_base64_char)
 }
 
-/// Whether a whole line looks like a full line of a private-key body. Hex digests lack mixed case,
-/// and paths have far more slashes than base64.
-fn is_key_body(line: &str) -> bool {
-    line.len() >= MIN_KEY_BODY_CHARS
-        && is_base64(line)
-        && line.bytes().any(|byte| byte.is_ascii_uppercase())
-        && line.bytes().any(|byte| byte.is_ascii_lowercase())
-        && line.bytes().any(|byte| byte.is_ascii_digit())
-        && line.bytes().filter(|&byte| byte == b'/').count() < line.len() / 8
-}
-
 fn is_key_tail(line: &str) -> bool {
     is_base64(line) && (line.len() >= MIN_KEY_TAIL_CHARS || line.ends_with('='))
+}
+
+/// Whether `line` is a header such as `Version: 1` or `DEK-Info: AES-128-CBC,…`, of which a private
+/// key may have any number before its body.
+fn is_armor_header(line: &str) -> bool {
+    line.split_once(':').is_some_and(|(name, value)| {
+        name.starts_with(|ch: char| ch.is_ascii_uppercase())
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+            && (value.is_empty() || value.starts_with(' '))
+    })
 }
 
 fn has_key_word(line: &str) -> bool {

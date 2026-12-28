@@ -109,6 +109,93 @@ fn secrets_wrapped_over_rows_are_redacted_on_every_row() {
 }
 
 #[test]
+fn a_wrap_counts_as_a_space_and_as_nothing() {
+    let prose = "Please copy the following output now";
+    for (columns, rows, leaks) in [
+        // Prose fills the row above, so the token has no space in front of it.
+        (
+            40,
+            vec![
+                prose,
+                "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "BBBBBBBBBBBBBBBBTAIL",
+            ],
+            "TAIL",
+        ),
+        (
+            40,
+            vec![
+                prose,
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY",
+                "ifQ.sig_secret_99999",
+            ],
+            "sig_secret",
+        ),
+        // The second part of the token is split as well.
+        (
+            40,
+            vec![
+                prose,
+                "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJ",
+                "zdWIiOiIxMjM0NTYifQ.sig_secret_99999",
+            ],
+            "sig_secret",
+        ),
+        // The wrap replaces the space that belongs to the match.
+        (
+            40,
+            vec![
+                "Send header to upstream using Bearer ",
+                "s3cr3t_token_1234567890",
+            ],
+            "1234567890",
+        ),
+        (
+            40,
+            vec![
+                "Send the header to upstream using Bearer",
+                "s3cr3t_token_1234567890_AAAAAAAAAAAAAAAA",
+                "BBBBBBBBTAIL",
+            ],
+            "TAIL",
+        ),
+        (
+            30,
+            vec!["cat: -----BEGIN RSA PRIVATE", "KEY-----", "c2hvcnQ"],
+            "c2hvcnQ",
+        ),
+    ] {
+        let redacted = encode(builtin(), paint(columns, &rows));
+        assert!(
+            !redacted.concat().contains(leaks),
+            "{rows:?} leaked as {redacted:?}"
+        );
+    }
+
+    assert_eq!(
+        encode(
+            with_literal("correct horse battery staple"),
+            paint(
+                40,
+                &["my passphrase is correct horse battery ", "staple ok"]
+            ),
+        ),
+        [
+            format!("my passphrase is {REDACTION_PLACEHOLDER}"),
+            format!("{REDACTION_PLACEHOLDER} ok"),
+        ]
+    );
+}
+
+#[test]
+fn many_spans_over_many_rows_map_to_their_own_rows() {
+    let rows = vec!["sk-a sk-b plain sk-c"; 300];
+    let expected =
+        format!("{REDACTION_PLACEHOLDER} {REDACTION_PLACEHOLDER} plain {REDACTION_PLACEHOLDER}");
+    assert_eq!(encode(builtin(), paint(20, &rows)), vec![expected; 300]);
+}
+
+#[test]
 fn a_secret_wrapped_from_scrollback_into_the_viewport_is_redacted() {
     let mut frame = paint(40, &["BBBBBBBBBBBBBBBBTAIL", "prompt$"]);
     frame.history = vec!["export GITHUB=ghp_AAAAAAAAAAAAAAAAAAAAAA".to_owned()];
@@ -123,6 +210,12 @@ fn half_typed_quotes_and_escaped_json_values_are_redacted() {
         r#"{"body":"{\"api_key\":\"s3cr3tvalue\"}"}"#,
         "Authorization: Bearer s3cr3tvalue",
         "Authorization: Bearer onlyletters",
+        "Bearer onlyletters",
+        "Bearer s3cr3tvalue",
+        "token only_letters_s3cr3tvalue",
+        "Basic onlyletters_pass",
+        "token onlyletters-key",
+        "deploy --api-key=onlyletters",
     ] {
         let redacted = builtin().redact_row(row);
         assert!(
@@ -164,6 +257,46 @@ fn key_bodies_without_a_begin_marker_are_redacted() {
     assert_eq!(
         encode(builtin(), paint(40, &[left, right])),
         [REDACTION_PLACEHOLDER; 2]
+    );
+}
+
+#[test]
+fn a_key_line_on_a_narrow_terminal_is_redacted() {
+    let (left, right) = KEY_LINES[0].split_at(36);
+    let mut frame = paint(36, &[right, "prompt$"]);
+    frame.history = vec![left.to_owned()];
+    assert_eq!(encode(builtin(), frame), [REDACTION_PLACEHOLDER, "prompt$"]);
+
+    // A full row of prose above the key hides neither part of it, and stays readable.
+    let prose = "now copy the key that follows below:";
+    assert_eq!(
+        encode(builtin(), paint(36, &[prose, left, right, "prompt$"])),
+        [
+            prose,
+            REDACTION_PLACEHOLDER,
+            REDACTION_PLACEHOLDER,
+            "prompt$"
+        ]
+    );
+}
+
+#[test]
+fn armor_headers_do_not_end_a_key_block() {
+    let rows = [
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        "Version: GnuPG v2",
+        "Comment: exported for backup",
+        "Charset: UTF-8",
+        "Hash: SHA512, SHA256",
+        "DEK-Info: AES-128-CBC,0123456789ABCDEF",
+        "",
+        "lQdGBF",
+        "=abCD",
+        "-----END PGP PRIVATE KEY BLOCK-----",
+    ];
+    assert_eq!(
+        encode(builtin(), paint(80, &rows)),
+        [REDACTION_PLACEHOLDER; 10]
     );
 }
 
