@@ -158,21 +158,22 @@ pub enum SayOutputTarget {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SayRequest {
     text: String,
-    voice: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voice: Option<String>,
     speed: f32,
     model_key: String,
     output_target: SayOutputTarget,
 }
 
 impl SayRequest {
-    /// Construct a validated [`SayRequest`] using default model (`kokoro`), voice (`af_heart`),
-    /// normal speaking speed (`1.0`), and speaker playback output.
+    /// Construct a validated [`SayRequest`] using the default model (`kokoro`), the default voice
+    /// of whichever backend speaks, normal speaking speed (`1.0`), and speaker playback output.
     pub fn new(text: impl Into<String>) -> Result<Self, LiveError> {
         let text = text.into();
         validate_say_text(&text)?;
         Ok(Self {
             text,
-            voice: DEFAULT_TTS_VOICE.to_owned(),
+            voice: None,
             speed: DEFAULT_TTS_SPEED,
             model_key: DEFAULT_TTS_MODEL_KEY.to_owned(),
             output_target: SayOutputTarget::Speaker,
@@ -183,7 +184,7 @@ impl SayRequest {
     pub fn with_voice(mut self, voice: impl Into<String>) -> Result<Self, LiveError> {
         let voice = voice.into();
         validate_identifier("voice", &voice)?;
-        self.voice = voice;
+        self.voice = Some(voice);
         Ok(self)
     }
 
@@ -219,7 +220,9 @@ impl SayRequest {
     /// Revalidate all fields (for example after deserialization).
     pub fn validate(&self) -> Result<(), LiveError> {
         validate_say_text(&self.text)?;
-        validate_identifier("voice", &self.voice)?;
+        if let Some(voice) = &self.voice {
+            validate_identifier("voice", voice)?;
+        }
         validate_identifier("model_key", &self.model_key)?;
         validate_speed(self.speed)?;
         if let SayOutputTarget::WavFile { relative_path } = &self.output_target {
@@ -237,9 +240,10 @@ impl SayRequest {
         &self.text
     }
 
-    /// Selected voice identifier.
-    pub fn voice(&self) -> &str {
-        &self.voice
+    /// Explicitly selected voice identifier, or `None` for the default of the backend: a cloud
+    /// candidate's own default voice, or [`DEFAULT_TTS_VOICE`] for a local model.
+    pub fn voice(&self) -> Option<&str> {
+        self.voice.as_deref()
     }
 
     /// Validated speaking rate multiplier.
@@ -261,8 +265,8 @@ impl SayRequest {
 /// Summary returned after [`crate::voice::SpeechSynthesizer::synthesize_request`] completes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SayResult {
-    /// Voice used for synthesis.
-    pub voice: String,
+    /// Explicitly requested voice, or `None` when the backend used its default.
+    pub voice: Option<String>,
     /// Model key used for synthesis.
     pub model_key: String,
     /// Uniform output sample rate in Hz.

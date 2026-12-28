@@ -10,7 +10,7 @@ use crate::{
     LiveError,
     voice::{
         cloud_tts::CloudTtsTransport,
-        say::{SayOutputTarget, SayRequest, SayResult},
+        say::{DEFAULT_TTS_VOICE, SayOutputTarget, SayRequest, SayResult},
         speakable::SpeakableSplitter,
         wav::{DecodedWav, MAX_WAV_SAMPLES, encode_wav, resample_pcm},
     },
@@ -164,7 +164,7 @@ impl SpeechSynthesizer {
         let duration_secs = f64::from(sample_count) / f64::from(sample_rate_hz);
 
         Ok(SayResult {
-            voice: request.voice().to_owned(),
+            voice: request.voice().map(ToOwned::to_owned),
             model_key: request.model_key().to_owned(),
             sample_rate_hz,
             segment_count,
@@ -178,13 +178,13 @@ impl SpeechSynthesizer {
         &self,
         model_key: &str,
         text: &str,
-        voice: &str,
+        voice: Option<&str>,
         speed: f32,
     ) -> Result<DecodedWav, LiveError> {
         let mut cloud_error: Option<LiveError> = None;
 
         if let Some(cloud) = &self.cloud {
-            match cloud.synthesize_wav(text, Some(voice), speed).await {
+            match cloud.synthesize_wav(text, voice, speed).await {
                 Ok(wav) => return Ok(wav),
                 Err(LiveError::RedirectRejected {
                     status,
@@ -201,7 +201,7 @@ impl SpeechSynthesizer {
 
         if let Some(local) = &self.local {
             return local
-                .synthesize_segment(model_key, text, voice, speed)
+                .synthesize_segment(model_key, text, voice.unwrap_or(DEFAULT_TTS_VOICE), speed)
                 .await;
         }
 

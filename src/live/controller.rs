@@ -199,6 +199,7 @@ pub struct LiveVoiceController {
     audio: Arc<dyn AudioDevicePort>,
     state: LiveVoiceState,
     muted: bool,
+    audio_open: bool,
     call_id: Option<String>,
     sdp_answer: Option<String>,
     selected_voice: Option<String>,
@@ -227,6 +228,7 @@ impl LiveVoiceController {
             audio,
             state: LiveVoiceState::Idle,
             muted: false,
+            audio_open: false,
             call_id: None,
             sdp_answer: None,
             selected_voice: None,
@@ -296,15 +298,11 @@ impl LiveVoiceController {
                 actual: state_label(self.state),
             });
         }
+        let initial_items = build_live_initial_items(&self.config.prior_history)?;
         self.state = LiveVoiceState::Connecting;
 
-        let initial_items = build_live_initial_items(&self.config.prior_history)?;
         if self.config.sdp_offer.is_none() {
-            if let Err(err) = self
-                .audio
-                .open_stream(&self.config.route, self.config.sample_rate_hz)
-                .await
-            {
+            if let Err(err) = self.open_audio().await {
                 self.state = LiveVoiceState::Error;
                 return Err(err);
             }
@@ -322,16 +320,8 @@ impl LiveVoiceController {
         let conn = match self.transport.connect(request).await {
             Ok(conn) => conn,
             Err(err) => {
-                if self.config.sdp_offer.is_none() {
-                    if let Err(close_err) = self.audio.close_stream().await {
-                        self.state = LiveVoiceState::Error;
-                        return Err(LiveError::Transport(format!(
-                            "{err} (audio cleanup also failed: {close_err})"
-                        )));
-                    }
-                }
                 self.state = LiveVoiceState::Error;
-                return Err(err);
+                return Err(with_cleanup(err, self.close_audio().await));
             }
         };
 
@@ -377,7 +367,10 @@ impl LiveVoiceController {
     }
 
     /// Switch media to `new_route`, closing the previous media peer and reseeding a new realtime
-    /// call with bounded prior and in-call voice turns.
+    /// call with bounded prior and in-call voice turns. A muted microphone stays muted throughout.
+    ///
+    /// On failure the new call and the audio streams are closed and the session ends in
+    /// [`LiveVoiceState::Error`].
     pub async fn switch_route(&mut self, new_route: LiveRoute) -> Result<(), LiveError> {
         if self.config.sdp_offer.is_some() {
             return Err(LiveError::InvalidInput(
@@ -397,17 +390,24 @@ impl LiveVoiceController {
         self.state = LiveVoiceState::SwitchingRoute;
         self.pending_delegations.clear();
 
-        if let Some(prev_call_id) = self.call_id.take() {
-            if let Some(usage) = self.transport.close(&prev_call_id, true).await? {
-                self.latest_usage = Some(usage);
-            }
+        if let Err(err) = self.reconnect(new_route).await {
+            let cleanup = self.release_media(false).await;
+            self.state = LiveVoiceState::Error;
+            return Err(with_cleanup(err, cleanup));
         }
-        self.audio.close_stream().await?;
+        self.refresh_audio_state(false);
+        Ok(())
+    }
+
+    async fn reconnect(&mut self, new_route: LiveRoute) -> Result<(), LiveError> {
+        self.release_media(true).await?;
 
         self.config.route = new_route;
-        self.audio
-            .open_stream(&self.config.route, self.config.sample_rate_hz)
-            .await?;
+        self.open_audio().await?;
+        if self.muted {
+            // Before the call exists, so that no microphone audio can reach it.
+            self.audio.set_muted(true).await?;
+        }
 
         let mut combined: Vec<(LiveTurnRole, String)> = Vec::new();
         for (role, text) in &self.config.prior_history {
@@ -434,32 +434,81 @@ impl LiveVoiceController {
             })
             .await?;
 
-        if self.muted {
-            self.audio.set_muted(true).await?;
-            self.transport.set_muted(&conn.call_id, true).await?;
-        }
-
-        self.call_id = Some(conn.call_id);
+        // Stored before anything else can fail, so that cleanup always knows about the call.
+        self.call_id = Some(conn.call_id.clone());
         self.selected_voice = Some(conn.selected_voice);
         self.event_rx = Some(conn.event_rx);
-        self.refresh_audio_state(false);
+        if self.muted {
+            self.transport.set_muted(&conn.call_id, true).await?;
+        }
         Ok(())
     }
 
-    /// Receive the next inbound [`LiveProtocolEvent`] from the transport and process it.
+    async fn open_audio(&mut self) -> Result<(), LiveError> {
+        self.audio
+            .open_stream(&self.config.route, self.config.sample_rate_hz)
+            .await?;
+        self.audio_open = true;
+        Ok(())
+    }
+
+    async fn close_audio(&mut self) -> Result<(), LiveError> {
+        if self.audio_open {
+            self.audio.close_stream().await?;
+            self.audio_open = false;
+        }
+        Ok(())
+    }
+
+    /// Close the call and the audio streams, attempting both and returning the first error.
+    async fn release_media(&mut self, graceful: bool) -> Result<(), LiveError> {
+        self.event_rx = None;
+        let mut closed = Ok(());
+        if let Some(call_id) = self.call_id.take() {
+            match self.transport.close(&call_id, graceful).await {
+                Ok(Some(usage)) => self.latest_usage = Some(usage),
+                Ok(None) => {}
+                Err(err) => closed = Err(err),
+            }
+        }
+        closed.and(self.close_audio().await)
+    }
+
+    /// Receive the next inbound [`LiveProtocolEvent`] from the transport and process it, closing
+    /// the microphone as soon as the server ends the session or reports an error, or the transport
+    /// goes away. Returns `None` once there is no transport to receive from.
     pub async fn next_event(&mut self) -> Result<Option<Vec<VoiceSessionCommand>>, LiveError> {
         let event = match self.event_rx.as_mut() {
             Some(rx) => rx.recv().await,
             None => return Ok(None),
         };
         let Some(event) = event else {
+            // Gone without a final `SessionClosed`.
+            self.event_rx = None;
+            if !matches!(self.state, LiveVoiceState::Stopped | LiveVoiceState::Error) {
+                self.state = LiveVoiceState::Error;
+            }
+            self.close_audio().await?;
             return Ok(None);
         };
-        self.handle_protocol_event(event).map(Some)
+        let handled = self.handle_protocol_event(event);
+        if matches!(self.state, LiveVoiceState::Stopped | LiveVoiceState::Error) {
+            if let Err(close_err) = self.close_audio().await {
+                self.state = LiveVoiceState::Error;
+                return Err(match handled {
+                    Ok(_) => close_err,
+                    Err(err) => with_cleanup(err, Err(close_err)),
+                });
+            }
+        }
+        handled.map(Some)
     }
 
     /// Process a single [`LiveProtocolEvent`] deterministically and emit strictly non-approval
     /// [`VoiceSessionCommand`]s (`RFC-0001 R16`).
+    ///
+    /// After [`LiveProtocolEvent::SessionClosed`] or an error, callers that do not use
+    /// [`Self::next_event`] MUST call [`Self::stop`] to release the microphone.
     pub fn handle_protocol_event(
         &mut self,
         event: LiveProtocolEvent,
@@ -549,9 +598,9 @@ impl LiveVoiceController {
                                 });
                             }
                         }
+                        let run_id = self.active_run()?;
                         self.pending_delegations.clear();
                         self.refresh_audio_state(false);
-                        let run_id = self.config.active_run_id.unwrap_or_else(RunId::initial);
                         commands.push(VoiceSessionCommand::CancelUntrustedTurn {
                             control_call_id: call_id,
                             origin: VoiceInputOrigin::UntrustedVoiceControl,
@@ -571,7 +620,7 @@ impl LiveVoiceController {
                                 max: MAX_LIVE_TRANSCRIPT_BYTES,
                             });
                         }
-                        let run_id = self.config.active_run_id.unwrap_or_else(RunId::initial);
+                        let run_id = self.active_run()?;
                         commands.push(VoiceSessionCommand::SteerUntrustedTurn {
                             control_call_id: call_id,
                             origin: VoiceInputOrigin::UntrustedVoiceControl,
@@ -755,37 +804,20 @@ impl LiveVoiceController {
     /// Stop the live session cleanly, releasing transport and audio resources and returning any
     /// computed budget estimate.
     pub async fn stop(&mut self, graceful: bool) -> Result<Option<LiveUsageEstimate>, LiveError> {
-        if self.state == LiveVoiceState::Stopped {
+        let already_stopped = self.state == LiveVoiceState::Stopped;
+        if already_stopped && self.call_id.is_none() && !self.audio_open {
             return self.current_usage_estimate();
         }
-        let mut first_error: Option<LiveError> = None;
 
-        if let Some(call_id) = self.call_id.take() {
-            match self.transport.close(&call_id, graceful).await {
-                Ok(Some(usage)) => self.latest_usage = Some(usage),
-                Ok(None) => {}
-                Err(err) => first_error = Some(err),
-            }
-        }
-        if self.config.sdp_offer.is_none() {
-            if let Err(err) = self.audio.close_stream().await {
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
-            }
-        }
-
-        self.event_rx = None;
+        // A session that the server closed has nothing left to end gracefully.
+        let released = self.release_media(graceful && !already_stopped).await;
         self.pending_delegations.clear();
-        self.state = if first_error.is_some() {
-            LiveVoiceState::Error
-        } else {
+        self.state = if released.is_ok() {
             LiveVoiceState::Stopped
+        } else {
+            LiveVoiceState::Error
         };
-
-        if let Some(err) = first_error {
-            return Err(err);
-        }
+        released?;
         self.current_usage_estimate()
     }
 
@@ -795,6 +827,13 @@ impl LiveVoiceController {
             .as_ref()
             .map(|usage| self.config.usage_estimator.estimate_usage(usage))
             .transpose()
+    }
+
+    fn active_run(&self) -> Result<RunId, LiveError> {
+        self.config.active_run_id.ok_or(LiveError::InvalidState {
+            expected: "active agent run",
+            actual: "no active agent run",
+        })
     }
 
     fn append_transcript(&mut self, role: LiveTurnRole, delta: &str) -> Result<(), LiveError> {
@@ -893,10 +932,7 @@ impl LiveVoiceController {
     }
 
     fn refresh_audio_state(&mut self, speaking_output: bool) {
-        if matches!(
-            self.state,
-            LiveVoiceState::Stopped | LiveVoiceState::Error | LiveVoiceState::SwitchingRoute
-        ) {
+        if matches!(self.state, LiveVoiceState::Stopped | LiveVoiceState::Error) {
             return;
         }
         if self.muted {
@@ -907,6 +943,16 @@ impl LiveVoiceController {
             self.state = LiveVoiceState::Speaking;
         } else {
             self.state = LiveVoiceState::Listening;
+        }
+    }
+}
+
+/// Combine the error that ended a session with a failure while cleaning up after it.
+fn with_cleanup(err: LiveError, cleanup: Result<(), LiveError>) -> LiveError {
+    match cleanup {
+        Ok(()) => err,
+        Err(cleanup_err) => {
+            LiveError::Transport(format!("{err} (cleanup also failed: {cleanup_err})"))
         }
     }
 }

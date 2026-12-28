@@ -2,7 +2,10 @@
 //! opaque [`oms_contracts::SecretHandleId`] handles, and [`oms_contracts::RedirectPolicy::DenyAll`]
 //! (`RFC-0001 R19, B5`; `RFC-0002 CS-34, CS-37, CS-54`).
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use oms_contracts::{
     CapabilityEpoch, CredentialScope, HttpBrokerRequest, LeaseEpoch, PolicyEpoch, RedirectPolicy,
@@ -201,12 +204,6 @@ struct CloudSpeechBody<'a> {
     speed: f32,
 }
 
-#[derive(Debug, Default)]
-struct FailoverState {
-    active_index: usize,
-    permanent_failures: Vec<String>,
-}
-
 /// Brokered cloud TTS client enforcing single-shot DNS pinning (`execute_http_pinned`),
 /// [`RedirectPolicy::DenyAll`], opaque [`SecretHandleId`] injection, bounded WAV responses, and
 /// ordered candidate failover (`R19`, `B5`, `CS-37`).
@@ -214,7 +211,7 @@ pub struct CloudTtsTransport {
     broker: Arc<dyn HttpCredentialBroker>,
     dns_resolver: Arc<dyn DnsResolver>,
     candidates: Vec<CloudTtsCandidate>,
-    state: Mutex<FailoverState>,
+    permanent_failures: Mutex<BTreeSet<usize>>,
 }
 
 impl CloudTtsTransport {
@@ -240,7 +237,7 @@ impl CloudTtsTransport {
             broker,
             dns_resolver: Arc::new(TokioDnsResolver::default()),
             candidates,
-            state: Mutex::new(FailoverState::default()),
+            permanent_failures: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -252,10 +249,19 @@ impl CloudTtsTransport {
 
     /// Return labels of candidates that failed permanently so far.
     pub async fn permanent_failures(&self) -> Vec<String> {
-        self.state.lock().await.permanent_failures.clone()
+        let failed = self.permanent_failures.lock().await;
+        self.candidates
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| failed.contains(idx))
+            .map(|(_, candidate)| candidate.label())
+            .collect()
     }
 
-    /// Synthesize one prose segment into decoded mono PCM WAV using the active candidate chain.
+    /// Synthesize one prose segment into decoded mono PCM WAV using the first working candidate.
+    ///
+    /// A candidate that fails permanently is skipped from then on; one that fails transiently is
+    /// tried again for the next segment.
     ///
     /// Redirect responses (`3xx` or `redirect_count > 0`) fail closed immediately with
     /// [`LiveError::RedirectRejected`] so credentials and prompts are never replayed after a
@@ -273,24 +279,17 @@ impl CloudTtsTransport {
         }
         validate_speed(speed)?;
 
-        let start_index = self.state.lock().await.active_index;
         let mut last_error: Option<LiveError> = None;
 
-        for idx in start_index..self.candidates.len() {
-            let Some(candidate) = self.candidates.get(idx) else {
-                break;
-            };
+        for (idx, candidate) in self.candidates.iter().enumerate() {
+            if self.permanent_failures.lock().await.contains(&idx) {
+                continue;
+            }
             match self
                 .attempt_candidate(candidate, text, voice_override, speed)
                 .await
             {
-                Ok(decoded) => {
-                    let mut guard = self.state.lock().await;
-                    if idx > guard.active_index {
-                        guard.active_index = idx;
-                    }
-                    return Ok(decoded);
-                }
+                Ok(decoded) => return Ok(decoded),
                 Err((
                     LiveError::RedirectRejected {
                         status,
@@ -310,15 +309,8 @@ impl CloudTtsTransport {
                     return Err(LiveError::Sdk(oms_sdk::SdkError::CapabilityDenied(reason)));
                 }
                 Err((err, kind)) => {
-                    let mut guard = self.state.lock().await;
                     if kind == CloudTtsFailureKind::Permanent {
-                        let label = candidate.label();
-                        if !guard.permanent_failures.contains(&label) {
-                            guard.permanent_failures.push(label);
-                        }
-                        if guard.active_index <= idx {
-                            guard.active_index = idx.saturating_add(1);
-                        }
+                        self.permanent_failures.lock().await.insert(idx);
                     }
                     last_error = Some(err);
                 }
@@ -382,7 +374,14 @@ impl CloudTtsTransport {
             self.dns_resolver.as_ref(),
         )
         .await
-        .map_err(|err| (err, CloudTtsFailureKind::Permanent))?;
+        .map_err(|err| {
+            let kind = if matches!(err, LiveError::Transport(_)) {
+                CloudTtsFailureKind::Transient
+            } else {
+                CloudTtsFailureKind::Permanent
+            };
+            (err, kind)
+        })?;
 
         let response = self
             .broker

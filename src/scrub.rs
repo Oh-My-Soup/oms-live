@@ -84,6 +84,12 @@ pub(crate) struct BuiltinSecretMatchers {
     connection_url: Regex,
 }
 
+/// Stands for the place where a terminal wrapped a line. The patterns below accept it both as a
+/// word boundary and as nothing at all, because the rows alone do not tell which one it was.
+/// Normalized rows never contain it.
+#[cfg(any(feature = "stream", feature = "live-voice"))]
+pub(crate) const WRAP_MARK: char = '\u{1f}';
+
 #[cfg(any(feature = "stream", feature = "live-voice"))]
 static BUILTIN_MATCHERS: OnceLock<Option<BuiltinSecretMatchers>> = OnceLock::new();
 
@@ -100,25 +106,38 @@ pub(crate) fn builtin_secret_matchers() -> Option<&'static BuiltinSecretMatchers
                 escaped_prefixes.join("|")
             );
             Some(BuiltinSecretMatchers {
+                // The spaces of a marker are optional: a wrap swallows the one it replaces.
                 pem_block: Regex::new(
-                    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                    r"(?s)-----BEGIN[A-Z0-9 \x1f]*PRIVATE[ \x1f]*KEY(?:[ \x1f]*BLOCK)?-----.*?-----END[A-Z0-9 \x1f]*PRIVATE[ \x1f]*KEY(?:[ \x1f]*BLOCK)?-----",
                 )
                 .ok()?,
-                pem_unterminated: Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*$")
-                    .ok()?,
+                pem_unterminated: Regex::new(
+                    r"(?s)-----BEGIN[A-Z0-9 \x1f]*PRIVATE[ \x1f]*KEY(?:[ \x1f]*BLOCK)?-----.*$",
+                )
+                .ok()?,
                 #[cfg(feature = "stream")]
-                pem_begin_line: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").ok()?,
+                pem_begin_line: Regex::new(
+                    r"-----BEGIN[A-Z0-9 \x1f]*PRIVATE[ \x1f]*KEY(?:[ \x1f]*BLOCK)?-----",
+                )
+                .ok()?,
                 #[cfg(feature = "stream")]
-                pem_end_line: Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").ok()?,
+                pem_end_line: Regex::new(
+                    r"-----END[A-Z0-9 \x1f]*PRIVATE[ \x1f]*KEY(?:[ \x1f]*BLOCK)?-----",
+                )
+                .ok()?,
                 token_prefix: Regex::new(&token_source).ok()?,
                 jwt: Regex::new(
-                    r"(?:^|[^A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})",
+                    r"(?:^|[^A-Za-z0-9_-])(eyJ[A-Za-z0-9_\x1f-]{4,}\.\x1f?e\x1f?y\x1f?J[A-Za-z0-9_\x1f-]{4,}\.[A-Za-z0-9_\x1f-]{4,})",
                 )
                 .ok()?,
-                bearer: Regex::new(r"(?i)\b(?:bearer|basic|token)[ \t]+([A-Za-z0-9._~+/=-]{6,})")
-                    .ok()?,
+                bearer: Regex::new(
+                    r#"(?i)(authorization(?:\\*["'])?[\s\x1f]*[:=][\s\x1f]*(?:\\*["'])?)?\b(bearer|basic|token)[ \t\x1f]+([A-Za-z0-9._~+/=\x1f-]{6,})"#,
+                )
+                .ok()?,
+                // A quoted value counts without its closing quote, which a wrapped row or a
+                // half-typed command does not have yet.
                 assignment: Regex::new(
-                    r#"(?:^|[^A-Za-z0-9_-])["']?((?:[A-Za-z_][A-Za-z0-9_-]*)?(?i:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|AUTH|CREDENTIAL|PRIVATE|OAUTH|AUTHORIZATION)(?:(?:_|-)[A-Za-z0-9_-]*)?)["']?\s*(?:=|:)\s*(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s"'`,;{}\[\]]{4,}))"#,
+                    r#"(?:^|[^A-Za-z0-9_])["']?((?:[A-Za-z_][A-Za-z0-9_-]*)?(?i:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|AUTH|CREDENTIAL|PRIVATE|OAUTH|AUTHORIZATION)(?:(?:_|-)[A-Za-z0-9_-]*)?)(?:\\*["'])?[\s\x1f]*(?:=|:)[\s\x1f]*(?:\\*"([^"\r\n]{4,})|\\*'([^'\r\n]{4,})|([^\s"'`,;{}\[\]]{4,}))"#,
                 )
                 .ok()?,
                 connection_url: Regex::new(
@@ -156,6 +175,27 @@ pub(crate) fn last_pem_private_key_end_end(plain: &str) -> Option<usize> {
         .find_iter(plain)
         .last()
         .map(|matched| matched.end())
+}
+
+/// Return the byte offset of the first PEM private key end marker on `plain`.
+#[cfg(feature = "stream")]
+pub(crate) fn first_pem_private_key_end_start(plain: &str) -> Option<usize> {
+    builtin_secret_matchers()?
+        .pem_end_line
+        .find(plain)
+        .map(|matched| matched.start())
+}
+
+/// Whether the word after `basic` or `token` looks like a credential and not like the rest of an
+/// English phrase such as "token counting" or "basic example".
+#[cfg(any(feature = "stream", feature = "live-voice"))]
+fn is_credential_like(word: &str) -> bool {
+    word.split(WRAP_MARK).any(|part| {
+        let part = part.trim_end_matches('.');
+        part.len() >= 20
+            || part.bytes().any(|byte| !byte.is_ascii_alphabetic())
+            || part.bytes().filter(u8::is_ascii_uppercase).count() >= 3
+    })
 }
 
 /// Collect byte spans of all built-in secrets (PEM private key blocks, API tokens, JWTs,
@@ -199,8 +239,13 @@ pub(crate) fn collect_builtin_secret_spans(plain: &str) -> Vec<(usize, usize)> {
         }
     }
     for captures in matchers.bearer.captures_iter(plain) {
-        if let Some(matched) = captures.get(1) {
-            spans.push((matched.start(), matched.end()));
+        if let (Some(scheme), Some(matched)) = (captures.get(2), captures.get(3)) {
+            if captures.get(1).is_some()
+                || scheme.as_str().eq_ignore_ascii_case("bearer")
+                || is_credential_like(matched.as_str())
+            {
+                spans.push((matched.start(), matched.end()));
+            }
         }
     }
     for captures in matchers.assignment.captures_iter(plain) {
@@ -221,6 +266,20 @@ pub(crate) fn collect_builtin_secret_spans(plain: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Sort byte spans and merge the ones that overlap or touch.
+#[cfg(any(feature = "stream", feature = "live-voice"))]
+pub(crate) fn merge_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    spans.sort_unstable();
+    spans.dedup_by(|(start, end), (_, last_end)| {
+        let overlaps = *start <= *last_end;
+        if overlaps {
+            *last_end = (*last_end).max(*end);
+        }
+        overlaps
+    });
+    spans
+}
+
 /// Merge overlapping byte spans and replace each span in `text` with `placeholder`.
 #[cfg(any(feature = "stream", feature = "live-voice"))]
 pub(crate) fn replace_merged_spans(
@@ -228,27 +287,10 @@ pub(crate) fn replace_merged_spans(
     mut spans: Vec<(usize, usize)>,
     placeholder: &str,
 ) -> String {
-    if spans.is_empty() {
-        return text.to_owned();
-    }
-    spans.sort_unstable_by_key(|(start, end)| (*start, *end));
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
-    for (start, end) in spans {
-        if start >= end
-            || end > text.len()
-            || !text.is_char_boundary(start)
-            || !text.is_char_boundary(end)
-        {
-            continue;
-        }
-        if let Some((_, last_end)) = merged.last_mut() {
-            if start <= *last_end {
-                *last_end = (*last_end).max(end);
-                continue;
-            }
-        }
-        merged.push((start, end));
-    }
+    spans.retain(|&(start, end)| {
+        start < end && text.is_char_boundary(start) && text.is_char_boundary(end)
+    });
+    let merged = merge_spans(spans);
 
     let mut output = String::with_capacity(text.len());
     let mut cursor = 0usize;

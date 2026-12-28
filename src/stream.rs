@@ -8,6 +8,7 @@ pub mod player;
 pub mod protocol;
 pub mod recorder;
 pub mod redactor;
+mod row_redaction;
 
 pub use clip_uploader::{
     CLIP_UPLOAD_ROUTE, ClipUploadConfig, ClipUploadRequest, ClipUploadResponse, ClipUploader,
@@ -33,6 +34,5 @@ pub use recorder::{
 };
 pub use redactor::{
     MAX_REDACTION_PATTERN_BYTES, MAX_REDACTION_RULES, MIN_PLAIN_SECRET_BYTES,
-    MIN_TYPED_PREFIX_BYTES, PemStreamState, REDACTION_PLACEHOLDER, StreamRedactor,
-    StreamRedactorConfig,
+    MIN_TYPED_PREFIX_BYTES, REDACTION_PLACEHOLDER, StreamRedactor, StreamRedactorConfig,
 };

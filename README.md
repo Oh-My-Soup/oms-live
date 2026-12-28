@@ -17,7 +17,8 @@ coordination, push-to-talk dictation, and brokered cloud speech synthesis crate 
    - `StreamRedactor` enforces a mandatory `oms-redaction-kernel`
      (`VerifiedMultiLiteralRedactor`) pass combined with credential prefix, assignment, and
      connection-URL scrubbing on ANSI-stripped text before any frame is emitted, recorded, muxed,
-     or uploaded.
+     or uploaded. Rows that fill the terminal width are scanned together with the rows they wrap
+     onto, and private-key bodies are recognized without their `BEGIN` line.
    - `StreamRecorder` persists timestamped `.ompcast` NDJSON recordings as atomic owner-private
      (`0600`) files via `oms-platform-user::private` and validates confined paths via
      `oms-platform-fs-safe`.
@@ -52,7 +53,8 @@ coordination, push-to-talk dictation, and brokered cloud speech synthesis crate 
      canonical mono PCM16 RIFF/WAVE buffers in pure Rust.
    - `CloudTtsTransport` synthesizes audio over a prioritized candidate chain strictly through
      `oms_sdk::HttpCredentialBroker`, opaque `SecretHandleId` handles, and
-     `RedirectPolicy::DenyAll`, classifying permanent 4xx failures and falling back cleanly.
+     `RedirectPolicy::DenyAll`. Permanent failures drop a candidate; transient ones (5xx, 429,
+     DNS) fall back for one segment only.
    - `SttEndpointConfig` validates local/remote STT model catalogs, ISO language codes, submit
      triggers (`never`, `release`, `release-complete`, `say-submit`), and brokered HTTPS endpoints.
    - `SayRequest` validates text length, speaking rate (`[0.5, 2.5]`), voice selection, and

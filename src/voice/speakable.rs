@@ -230,6 +230,10 @@ impl SpeakableSplitter {
             self.hard_break(out);
             return;
         }
+        // Indentation carries no speech, and a fence or list marker inside a list is indented.
+        if self.prefix.is_empty() && matches!(ch, ' ' | '\t') {
+            return;
+        }
         self.prefix.push(ch);
         match classify_prefix(&self.prefix) {
             PrefixDecision::Undecided => {
@@ -273,7 +277,8 @@ impl SpeakableSplitter {
             self.code_line.clear();
             return;
         }
-        if self.code_line.len() < 16 {
+        let indentation = self.code_line.is_empty() && matches!(ch, ' ' | '\t');
+        if !indentation && self.code_line.len() < 16 {
             self.code_line.push(ch);
         }
     }

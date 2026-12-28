@@ -19,12 +19,13 @@ use crate::{
     LiveError,
     scrub::{sanitize_single_line_terminal, truncate_utf8_chars},
     stream::{
-        paint_encoder::{PaintEncoder, normalize_and_redact_frame_with_pem_state},
+        paint_encoder::PaintEncoder,
         protocol::{
             MAX_STREAM_FRAME_BYTES, PresentedFrame, STREAM_TITLE_MAX_CHARS, StreamFrame,
             validate_dimensions,
         },
-        redactor::{PemStreamState, StreamRedactor},
+        redactor::StreamRedactor,
+        row_redaction::FrameRedactionState,
     },
 };
 
@@ -135,8 +136,8 @@ impl Recording {
     }
 
     /// Re-redact header metadata and every recorded screen frame using `redactor`, normalizing
-    /// untrusted terminal escapes and tracking multi-row PEM private-key blocks across frames
-    /// (`CS-55`).
+    /// untrusted terminal escapes and tracking wrapped secrets and PEM private-key blocks across
+    /// rows and frames (`CS-55`).
     pub fn redact_with(&self, redactor: &StreamRedactor) -> Self {
         let mut header = self.header.clone();
         header.title = redactor.redact_row(&sanitize_single_line_terminal(&header.title));
@@ -147,17 +148,13 @@ impl Recording {
         if let Some(owner) = &header.owner {
             header.owner = Some(redactor.redact_row(&sanitize_single_line_terminal(owner)));
         }
-        let mut pem_state = PemStreamState::default();
+        let mut redaction = FrameRedactionState::new(header.cols);
         let events = self
             .events
             .iter()
             .map(|event| RecordingEvent {
                 at_ms: event.at_ms,
-                frame: normalize_and_redact_frame_with_pem_state(
-                    event.frame.clone(),
-                    redactor,
-                    &mut pem_state,
-                ),
+                frame: redaction.redact_frame(event.frame.clone(), redactor),
             })
             .collect();
         Self { header, events }
@@ -446,6 +443,9 @@ impl StreamRecorder {
     }
 
     /// Drain pending frames from the encoder and append them with the current elapsed timestamp.
+    ///
+    /// A frame that a recording cannot hold is left out and reported as an error. The recording
+    /// stays valid, and the next paint is recorded as a full screen.
     pub fn drain_pending_frames(&mut self) -> Result<usize, LiveError> {
         if self.finished {
             return Err(LiveError::InvalidState {
@@ -456,40 +456,55 @@ impl StreamRecorder {
         let at_ms = self.elapsed_ms();
         let frames = self.encoder.drain(true);
         let mut added = 0usize;
+        let mut first_error = None;
         for frame in frames {
-            if self.events.len() >= MAX_RECORDING_EVENTS {
-                return Err(LiveError::LimitExceeded {
-                    resource: "recording events",
-                    actual: self.events.len().saturating_add(1),
-                    max: MAX_RECORDING_EVENTS,
-                });
+            match self.append_frame(at_ms, frame) {
+                Ok(()) => added = added.saturating_add(1),
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                }
             }
-            let encoded_line = serde_json::to_string(&(at_ms, &frame)).map_err(|err| {
-                LiveError::InvalidInput(format!("failed to serialize recording frame: {err}"))
-            })?;
-            if encoded_line.len() > MAX_STREAM_FRAME_BYTES {
-                return Err(LiveError::FrameTooLarge {
-                    actual: encoded_line.len(),
-                    max: MAX_STREAM_FRAME_BYTES,
-                });
-            }
-            let next_bytes = self
-                .serialized_bytes
-                .checked_add(encoded_line.len())
-                .and_then(|sum| sum.checked_add(1))
-                .ok_or(LiveError::ArithmeticOverflow("recording serialized bytes"))?;
-            if next_bytes > MAX_RECORDING_BYTES {
-                return Err(LiveError::LimitExceeded {
-                    resource: "recording bytes",
-                    actual: next_bytes,
-                    max: MAX_RECORDING_BYTES,
-                });
-            }
-            self.serialized_bytes = next_bytes;
-            self.events.push(RecordingEvent { at_ms, frame });
-            added = added.saturating_add(1);
+        }
+        if let Some(err) = first_error {
+            self.encoder.force_full();
+            return Err(err);
         }
         Ok(added)
+    }
+
+    fn append_frame(&mut self, at_ms: u64, frame: StreamFrame) -> Result<(), LiveError> {
+        frame.validate()?;
+        if self.events.len() >= MAX_RECORDING_EVENTS {
+            return Err(LiveError::LimitExceeded {
+                resource: "recording events",
+                actual: self.events.len().saturating_add(1),
+                max: MAX_RECORDING_EVENTS,
+            });
+        }
+        let encoded_line = serde_json::to_string(&(at_ms, &frame)).map_err(|err| {
+            LiveError::InvalidInput(format!("failed to serialize recording frame: {err}"))
+        })?;
+        if encoded_line.len() > MAX_STREAM_FRAME_BYTES {
+            return Err(LiveError::FrameTooLarge {
+                actual: encoded_line.len(),
+                max: MAX_STREAM_FRAME_BYTES,
+            });
+        }
+        let next_bytes = self
+            .serialized_bytes
+            .checked_add(encoded_line.len())
+            .and_then(|sum| sum.checked_add(1))
+            .ok_or(LiveError::ArithmeticOverflow("recording serialized bytes"))?;
+        if next_bytes > MAX_RECORDING_BYTES {
+            return Err(LiveError::LimitExceeded {
+                resource: "recording bytes",
+                actual: next_bytes,
+                max: MAX_RECORDING_BYTES,
+            });
+        }
+        self.serialized_bytes = next_bytes;
+        self.events.push(RecordingEvent { at_ms, frame });
+        Ok(())
     }
 
     /// Atomically persist the full redacted recording to its owner-private (`0600`) file using
@@ -506,11 +521,12 @@ impl StreamRecorder {
     }
 
     /// Drain remaining frames, flush atomically to the private file, and return the finalized
-    /// [`Recording`].
+    /// [`Recording`]. Everything recorded so far is persisted even when the last frames are refused.
     pub fn finish(mut self) -> Result<Recording, LiveError> {
         if !self.finished {
-            self.drain_pending_frames()?;
+            let drained = self.drain_pending_frames();
             self.flush_atomic_private()?;
+            drained?;
             self.finished = true;
         }
         Ok(Recording {
