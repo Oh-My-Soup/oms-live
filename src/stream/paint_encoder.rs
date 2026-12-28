@@ -1,8 +1,6 @@
 //! Presented terminal frame encoder producing stream-safe, redacted [`StreamFrame`]s
 //! (`RFC-0002 CS-35, CS-36, CS-37, CS-55`).
 
-use std::collections::BTreeMap;
-
 use oms_sdk::is_bidi_control;
 use url::Url;
 
@@ -13,9 +11,9 @@ use crate::{
         protocol::{
             PresentedFrame, STREAM_HISTORY_LIMIT, StreamFrame, StreamRow, validate_dimensions,
         },
-        redactor::{
-            PemRowEffect, PemStreamState, StreamRedactor, advance_pem_block_state,
-            redact_frame_with_pem_state_using,
+        redactor::StreamRedactor,
+        row_redaction::{
+            IMAGE_ROW_PLACEHOLDER, NormalizedStreamRow, RowCache, RowCarry, redact_rows, skip_rows,
         },
     },
 };
@@ -26,28 +24,8 @@ pub const STREAM_FLUSH_INTERVAL_MS: u64 = 50;
 /// Unicode Kitty graphics placeholder codepoint (`U+10EEEE`).
 const IMAGE_PLACEHOLDER: char = '\u{10eeee}';
 
-/// Stream placeholder emitted for non-secret rows carrying Kitty, iTerm2, or Sixel graphics.
-const IMAGE_ROW_PLACEHOLDER: &str = "[image]";
-
 /// Maximum recursive unwrapping depth for nested `tmux;` DCS passthrough sequences (`CS-37`).
 const MAX_TMUX_NESTING_DEPTH: usize = 4;
-
-/// Non-lossy normalized stream row carrying visible text before collapsing image-bearing rows to
-/// `[image]`, so PEM-state scanning and secret redaction inspect the visible text first (`CS-55`).
-struct NormalizedStreamRow {
-    visible_stream_row: StreamRow,
-    has_image: bool,
-}
-
-impl NormalizedStreamRow {
-    fn into_stream_row(self) -> StreamRow {
-        if self.has_image {
-            IMAGE_ROW_PLACEHOLDER.to_owned()
-        } else {
-            self.visible_stream_row
-        }
-    }
-}
 
 /// Convert one terminal row into the stream-safe ANSI subset.
 ///
@@ -55,14 +33,26 @@ impl NormalizedStreamRow {
 /// contributes its visible text payload without terminal-specific scaling, while
 /// Kitty/iTerm2/Sixel graphics placements collapse to `[image]`.
 pub fn normalize_stream_row(row: &str) -> StreamRow {
-    normalize_stream_row_parts(row, None).into_stream_row()
+    let normalized = normalize_stream_row_parts(row, 0, None);
+    if normalized.has_image {
+        IMAGE_ROW_PLACEHOLDER.to_owned()
+    } else {
+        normalized.visible
+    }
 }
 
-fn normalize_stream_row_parts(row: &str, redactor: Option<&StreamRedactor>) -> NormalizedStreamRow {
-    normalize_stream_row_parts_depth(row, 0, redactor)
+/// Normalize `rows` into the stream-safe ANSI subset, dropping hyperlinks that `redactor` finds a
+/// secret in, and keeping the visible text of image-bearing rows for secret scanning.
+pub(crate) fn normalize_rows(
+    rows: &[String],
+    redactor: &StreamRedactor,
+) -> Vec<NormalizedStreamRow> {
+    rows.iter()
+        .map(|row| normalize_stream_row_parts(row, 0, Some(redactor)))
+        .collect()
 }
 
-fn normalize_stream_row_parts_depth(
+fn normalize_stream_row_parts(
     row: &str,
     depth: usize,
     redactor: Option<&StreamRedactor>,
@@ -194,15 +184,12 @@ fn normalize_stream_row_parts_depth(
             } else if kind == b'P' && depth < MAX_TMUX_NESTING_DEPTH {
                 if let Some(tmux_inner) = payload.strip_prefix("tmux;") {
                     let unescaped = tmux_inner.replace("\x1b\x1b", "\x1b");
-                    let nested = normalize_stream_row_parts_depth(
-                        &unescaped,
-                        depth.saturating_add(1),
-                        redactor,
-                    );
+                    let nested =
+                        normalize_stream_row_parts(&unescaped, depth.saturating_add(1), redactor);
                     if nested.has_image {
                         image = true;
                     }
-                    output.push_str(&nested.visible_stream_row);
+                    output.push_str(&nested.visible);
                 }
             }
 
@@ -231,7 +218,7 @@ fn normalize_stream_row_parts_depth(
     }
 
     NormalizedStreamRow {
-        visible_stream_row: output,
+        visible: output,
         has_image: image,
     }
 }
@@ -270,35 +257,6 @@ fn is_safe_osc8_payload(payload: &str, redactor: Option<&StreamRedactor>) -> boo
     !has_secret
 }
 
-/// Normalize and redact one terminal row while deriving cross-row PEM private-key state from the
-/// non-lossy visible stream text before collapsing image-bearing rows to `[image]` (`CS-55`).
-pub(crate) fn normalize_and_redact_row_with_pem_state(
-    row: &str,
-    redactor: &StreamRedactor,
-    in_pem_block: &mut bool,
-) -> (StreamRow, PemRowEffect) {
-    let normalized = normalize_stream_row_parts(row, Some(redactor));
-    redactor.redact_visible_row_with_pem_state(
-        &normalized.visible_stream_row,
-        normalized.has_image,
-        IMAGE_ROW_PLACEHOLDER,
-        in_pem_block,
-    )
-}
-
-/// Normalize and redact every terminal row carried by a [`StreamFrame`], deriving PEM private-key
-/// state from non-lossy visible stream text before collapsing image-bearing rows to `[image]`
-/// (`CS-55`).
-pub(crate) fn normalize_and_redact_frame_with_pem_state(
-    frame: StreamFrame,
-    redactor: &StreamRedactor,
-    state: &mut PemStreamState,
-) -> StreamFrame {
-    redact_frame_with_pem_state_using(frame, state, |row, pem| {
-        normalize_and_redact_row_with_pem_state(row, redactor, pem)
-    })
-}
-
 fn is_iterm_file_payload(payload: &str) -> bool {
     payload.starts_with("File=") || payload.contains(";File=")
 }
@@ -333,7 +291,7 @@ fn is_sixel_payload(payload: &str) -> bool {
 pub struct PaintEncoder {
     redactor: StreamRedactor,
     pending_raw_viewport: Option<Vec<String>>,
-    pending_viewport: Option<Vec<StreamRow>>,
+    last_raw_viewport: Option<Vec<String>>,
     pending_history: Vec<String>,
     pending_history_skipped: usize,
     pending_reset: bool,
@@ -345,8 +303,8 @@ pub struct PaintEncoder {
     last_viewport: Option<Vec<StreamRow>>,
     last_alt: Option<bool>,
     pending_alt: bool,
-    pem_state: PemStreamState,
-    row_cache: BTreeMap<String, StreamRow>,
+    history_carry: RowCarry,
+    row_cache: RowCache,
 }
 
 impl PaintEncoder {
@@ -356,7 +314,7 @@ impl PaintEncoder {
         Ok(Self {
             redactor,
             pending_raw_viewport: None,
-            pending_viewport: None,
+            last_raw_viewport: None,
             pending_history: Vec::new(),
             pending_history_skipped: 0,
             pending_reset: false,
@@ -368,8 +326,8 @@ impl PaintEncoder {
             last_viewport: None,
             last_alt: None,
             pending_alt: false,
-            pem_state: PemStreamState::default(),
-            row_cache: BTreeMap::new(),
+            history_carry: RowCarry::default(),
+            row_cache: RowCache::default(),
         })
     }
 
@@ -384,7 +342,6 @@ impl PaintEncoder {
             || !self.pending_history.is_empty()
             || self.pending_history_skipped > 0
             || self.pending_raw_viewport.is_some()
-            || self.pending_viewport.is_some()
     }
 
     /// Queue a newly presented terminal paint snapshot.
@@ -395,7 +352,7 @@ impl PaintEncoder {
             self.pending_force_full = true;
             self.pending_history.clear();
             self.pending_history_skipped = 0;
-            self.pem_state.reset();
+            self.history_carry = RowCarry::default();
         }
         if !paint.history.is_empty() {
             self.pending_history.extend(paint.history);
@@ -408,13 +365,13 @@ impl PaintEncoder {
                 let target = STREAM_HISTORY_LIMIT.saturating_sub(1);
                 let excess = self.pending_history.len().saturating_sub(target);
                 self.pending_history_skipped = self.pending_history_skipped.saturating_add(excess);
-                for dropped_row in self.pending_history.drain(..excess) {
-                    let normalized = normalize_stream_row_parts(&dropped_row, Some(&self.redactor));
-                    advance_pem_block_state(
-                        &normalized.visible_stream_row,
-                        self.pem_state.history_in_pem_mut(),
-                    );
-                }
+                let dropped: Vec<String> = self.pending_history.drain(..excess).collect();
+                skip_rows(
+                    &normalize_rows(&dropped, &self.redactor),
+                    paint.columns,
+                    &self.redactor,
+                    &mut self.history_carry,
+                );
             }
         }
         if paint.columns != self.pending_columns || paint.rows != self.pending_rows {
@@ -428,22 +385,28 @@ impl PaintEncoder {
         self.pending_columns = paint.columns;
         self.pending_rows = paint.rows;
         self.pending_raw_viewport = Some(paint.viewport);
-        self.pending_viewport = None;
         Ok(())
     }
 
-    /// Swap in a new [`StreamRedactor`] and drop cached encoded rows so the next drain re-redacts.
+    /// Swap in a new [`StreamRedactor`] and queue the current screen again, so the next drain
+    /// replaces what viewers see with rows redacted under the new rules.
     pub fn set_redactor(&mut self, redactor: StreamRedactor) {
         self.redactor = redactor;
-        self.row_cache.clear();
+        self.row_cache = RowCache::default();
+        self.resync();
     }
 
     /// Force the next drain to emit a full viewport snapshot (re-sending the last one if idle).
     pub fn resync(&mut self) {
-        self.pending_force_full = true;
-        if self.pending_raw_viewport.is_none() && self.pending_viewport.is_none() {
-            self.pending_viewport.clone_from(&self.last_viewport);
+        self.force_full();
+        if self.pending_raw_viewport.is_none() {
+            self.pending_raw_viewport = self.last_raw_viewport.take();
         }
+    }
+
+    /// Make the next emitted screen a full viewport, because a consumer lost an earlier frame.
+    pub(crate) fn force_full(&mut self) {
+        self.pending_force_full = true;
     }
 
     /// Drain pending paints into ordered, stream-safe, redacted [`StreamFrame`]s.
@@ -456,11 +419,13 @@ impl PaintEncoder {
             frames.push(StreamFrame::Reset);
         }
         if !self.pending_history.is_empty() || self.pending_history_skipped > 0 {
-            let mut temp_cache = BTreeMap::new();
-            let mut history_pem = self.pem_state.history_in_pem();
-            let history =
-                self.encode_rows(&self.pending_history, &mut history_pem, &mut temp_cache);
-            *self.pem_state.history_in_pem_mut() = history_pem;
+            let history = redact_rows(
+                &normalize_rows(&self.pending_history, &self.redactor),
+                self.pending_columns,
+                &self.redactor,
+                &mut self.history_carry,
+                None,
+            );
             let mut rows = Vec::with_capacity(
                 history
                     .len()
@@ -491,7 +456,7 @@ impl PaintEncoder {
         self.pending_history_skipped = 0;
         self.pending_force_full = false;
 
-        if self.pending_raw_viewport.is_none() && self.pending_viewport.is_none() {
+        if self.pending_raw_viewport.is_none() {
             return frames;
         }
         if !emit_screen {
@@ -499,18 +464,17 @@ impl PaintEncoder {
             return frames;
         }
 
-        let viewport = if let Some(raw) = self.pending_raw_viewport.take() {
-            self.pending_viewport = None;
-            let mut next_cache = BTreeMap::new();
-            let mut viewport_pem = self.pem_state.history_in_pem();
-            let encoded = self.encode_rows(&raw, &mut viewport_pem, &mut next_cache);
-            self.row_cache = next_cache;
-            encoded
-        } else if let Some(ready) = self.pending_viewport.take() {
-            ready
-        } else {
+        let Some(raw) = self.pending_raw_viewport.take() else {
             return frames;
         };
+        let viewport = redact_rows(
+            &normalize_rows(&raw, &self.redactor),
+            self.pending_columns,
+            &self.redactor,
+            &mut self.history_carry.clone(),
+            Some(&mut self.row_cache),
+        );
+        self.last_raw_viewport = Some(raw);
 
         let previous = self.last_viewport.replace(viewport.clone());
         let Some(last) = previous else {
@@ -548,31 +512,5 @@ impl PaintEncoder {
             frames.push(StreamFrame::Viewport { rows: viewport });
         }
         frames
-    }
-
-    fn encode_rows(
-        &self,
-        rows: &[String],
-        in_pem_block: &mut bool,
-        next_cache: &mut BTreeMap<String, StreamRow>,
-    ) -> Vec<StreamRow> {
-        rows.iter()
-            .map(|row| {
-                let was_in_pem = *in_pem_block;
-                let encoded = if was_in_pem {
-                    normalize_and_redact_row_with_pem_state(row, &self.redactor, in_pem_block).0
-                } else if let Some(hit) = next_cache.get(row) {
-                    hit.clone()
-                } else if let Some(hit) = self.row_cache.get(row) {
-                    hit.clone()
-                } else {
-                    normalize_and_redact_row_with_pem_state(row, &self.redactor, in_pem_block).0
-                };
-                if !was_in_pem && !*in_pem_block {
-                    next_cache.insert(row.clone(), encoded.clone());
-                }
-                encoded
-            })
-            .collect()
     }
 }

@@ -15,13 +15,13 @@ use crate::{
     LiveError,
     scrub::{sanitize_single_line_terminal, truncate_utf8_chars, validate_broker_http_url},
     stream::{
-        paint_encoder::normalize_and_redact_frame_with_pem_state,
         protocol::{
             STREAM_CHAT_TEXT_MAX_CHARS, STREAM_LOCAL_PROTO, STREAM_TITLE_MAX_CHARS,
             STREAM_WIRE_PROTO, StreamChatMessage, StreamFrame, StreamPaneFrame, StreamScreen,
             StreamSessionFrame, StreamStreamerFrame, parse_bounded_session_frame,
         },
-        redactor::{PemStreamState, StreamRedactor},
+        redactor::StreamRedactor,
+        row_redaction::FrameRedactionState,
     },
 };
 
@@ -190,7 +190,7 @@ struct PaneState {
     title: String,
     screen: StreamScreen,
     paused: bool,
-    pem_state: PemStreamState,
+    redaction: FrameRedactionState,
 }
 
 /// Convert a public stream base URL (`https://...` or explicit loopback `http://...`) into its
@@ -339,11 +339,7 @@ impl StreamMuxHost {
                         "unexpected control frame".to_owned(),
                     ));
                 };
-                let redacted = normalize_and_redact_frame_with_pem_state(
-                    screen_frame,
-                    &self.redactor,
-                    &mut pane.pem_state,
-                );
+                let redacted = pane.redaction.redact_frame(screen_frame, &self.redactor);
                 pane.screen.apply(&redacted)?;
                 screen_frame_to_pane_wire(pane.id, redacted)
             }
@@ -403,7 +399,7 @@ impl StreamMuxHost {
             title: safe_title.clone(),
             screen,
             paused: false,
-            pem_state: PemStreamState::default(),
+            redaction: FrameRedactionState::new(cols),
         };
         self.panes_by_conn.insert(conn_id, pane);
 

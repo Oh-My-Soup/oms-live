@@ -101,24 +101,32 @@ pub(crate) fn builtin_secret_matchers() -> Option<&'static BuiltinSecretMatchers
             );
             Some(BuiltinSecretMatchers {
                 pem_block: Regex::new(
-                    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
                 )
                 .ok()?,
-                pem_unterminated: Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*$")
+                pem_unterminated: Regex::new(
+                    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*$",
+                )
+                .ok()?,
+                #[cfg(feature = "stream")]
+                pem_begin_line: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
                     .ok()?,
                 #[cfg(feature = "stream")]
-                pem_begin_line: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").ok()?,
-                #[cfg(feature = "stream")]
-                pem_end_line: Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").ok()?,
+                pem_end_line: Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+                    .ok()?,
                 token_prefix: Regex::new(&token_source).ok()?,
                 jwt: Regex::new(
                     r"(?:^|[^A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})",
                 )
                 .ok()?,
-                bearer: Regex::new(r"(?i)\b(?:bearer|basic|token)[ \t]+([A-Za-z0-9._~+/=-]{6,})")
-                    .ok()?,
+                bearer: Regex::new(
+                    r#"(?i)(authorization(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?)?\b(?:bearer|basic|token)[ \t]+([A-Za-z0-9._~+/=-]{6,})"#,
+                )
+                .ok()?,
+                // A quoted value counts without its closing quote, which a wrapped row or a
+                // half-typed command does not have yet.
                 assignment: Regex::new(
-                    r#"(?:^|[^A-Za-z0-9_-])["']?((?:[A-Za-z_][A-Za-z0-9_-]*)?(?i:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|AUTH|CREDENTIAL|PRIVATE|OAUTH|AUTHORIZATION)(?:(?:_|-)[A-Za-z0-9_-]*)?)["']?\s*(?:=|:)\s*(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s"'`,;{}\[\]]{4,}))"#,
+                    r#"(?:^|[^A-Za-z0-9_-])["']?((?:[A-Za-z_][A-Za-z0-9_-]*)?(?i:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|AUTH|CREDENTIAL|PRIVATE|OAUTH|AUTHORIZATION)(?:(?:_|-)[A-Za-z0-9_-]*)?)(?:\\*["'])?\s*(?:=|:)\s*(?:\\*"([^"\r\n]{4,})|\\*'([^'\r\n]{4,})|([^\s"'`,;{}\[\]]{4,}))"#,
                 )
                 .ok()?,
                 connection_url: Regex::new(
@@ -156,6 +164,26 @@ pub(crate) fn last_pem_private_key_end_end(plain: &str) -> Option<usize> {
         .find_iter(plain)
         .last()
         .map(|matched| matched.end())
+}
+
+/// Return the byte offset of the first PEM private key end marker on `plain`.
+#[cfg(feature = "stream")]
+pub(crate) fn first_pem_private_key_end_start(plain: &str) -> Option<usize> {
+    builtin_secret_matchers()?
+        .pem_end_line
+        .find(plain)
+        .map(|matched| matched.start())
+}
+
+/// Whether the word after `bearer`, `basic`, or `token` looks like a credential and not like the
+/// rest of an English phrase such as "token counting" or "basic example".
+#[cfg(any(feature = "stream", feature = "live-voice"))]
+fn is_credential_like(word: &str) -> bool {
+    word.len() >= 20
+        || word
+            .bytes()
+            .any(|byte| byte.is_ascii_digit() || matches!(byte, b'=' | b'+'))
+        || word.bytes().filter(u8::is_ascii_uppercase).count() >= 3
 }
 
 /// Collect byte spans of all built-in secrets (PEM private key blocks, API tokens, JWTs,
@@ -199,8 +227,10 @@ pub(crate) fn collect_builtin_secret_spans(plain: &str) -> Vec<(usize, usize)> {
         }
     }
     for captures in matchers.bearer.captures_iter(plain) {
-        if let Some(matched) = captures.get(1) {
-            spans.push((matched.start(), matched.end()));
+        if let Some(matched) = captures.get(2) {
+            if captures.get(1).is_some() || is_credential_like(matched.as_str()) {
+                spans.push((matched.start(), matched.end()));
+            }
         }
     }
     for captures in matchers.assignment.captures_iter(plain) {

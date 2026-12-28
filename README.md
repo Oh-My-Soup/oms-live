@@ -17,7 +17,8 @@ coordination, push-to-talk dictation, and brokered cloud speech synthesis crate 
    - `StreamRedactor` enforces a mandatory `oms-redaction-kernel`
      (`VerifiedMultiLiteralRedactor`) pass combined with credential prefix, assignment, and
      connection-URL scrubbing on ANSI-stripped text before any frame is emitted, recorded, muxed,
-     or uploaded.
+     or uploaded. Rows that fill the terminal width are scanned together with the rows they wrap
+     onto, and private-key bodies are recognized without their `BEGIN` line.
    - `StreamRecorder` persists timestamped `.ompcast` NDJSON recordings as atomic owner-private
      (`0600`) files via `oms-platform-user::private` and validates confined paths via
      `oms-platform-fs-safe`.
