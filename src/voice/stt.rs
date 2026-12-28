@@ -112,7 +112,7 @@ pub enum SttSubmitTrigger {
     Release,
     /// Auto-submit on key release when the utterance ends with terminal sentence punctuation.
     ReleaseComplete,
-    /// Auto-submit when the utterance ends with a word containing `"submit"`, stripping that word.
+    /// Auto-submit when the last word of the utterance is `"submit"`, stripping that word.
     SaySubmit,
 }
 
@@ -171,7 +171,7 @@ pub fn evaluate_submit_trigger(
                 .rfind(char::is_whitespace)
                 .map_or(0, |ws_idx| ws_idx.saturating_add(1));
             let last_word = core.get(last_word_start..).unwrap_or("");
-            if last_word.to_ascii_lowercase().contains("submit") {
+            if last_word.eq_ignore_ascii_case("submit") {
                 let kept_raw = core.get(..last_word_start).unwrap_or("").trim_end();
                 let trimmed_chars = utterance
                     .chars()

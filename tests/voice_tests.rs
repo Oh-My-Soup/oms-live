@@ -347,6 +347,134 @@ async fn speech_synthesizer_splits_markdown_resamples_across_rates_and_encodes_w
     assert_eq!(decoded.pcm.len(), 1_440);
 }
 
+fn tts_candidate(host: &str, default_voice: &str) -> CloudTtsCandidate {
+    CloudTtsCandidate::new(CloudTtsCandidateSpec {
+        provider_label: host.to_owned(),
+        model_id: "tts".to_owned(),
+        provider_kind: CloudTtsProviderKind::OpenAiSpeech,
+        endpoint_url: format!("https://{host}/v1/audio/speech"),
+        default_voice: default_voice.to_owned(),
+        secret_handle: SecretHandleId::new("secret:tts").unwrap(),
+        lease_epoch: LeaseEpoch::initial(),
+        policy_epoch: PolicyEpoch::initial(),
+        capability_epoch: CapabilityEpoch::initial(),
+        allow_loopback_http: false,
+    })
+    .unwrap()
+}
+
+fn tts_response(status: u16) -> HttpBrokerResponse {
+    HttpBrokerResponse {
+        status,
+        headers: BTreeMap::new(),
+        body: if status == 200 {
+            sample_wav(24_000, 240)
+        } else {
+            b"failed".to_vec()
+        },
+        final_url: String::new(),
+        redirect_count: 0,
+    }
+}
+
+#[tokio::test]
+async fn a_request_without_a_voice_uses_the_default_voice_of_the_cloud_candidate() {
+    let broker = Arc::new(ScriptedBroker::new(vec![
+        tts_response(200),
+        tts_response(200),
+    ]));
+    let cloud = CloudTtsTransport::new(
+        broker.clone(),
+        vec![tts_candidate("api.openai.com", "coral")],
+    )
+    .unwrap()
+    .with_dns_resolver(public_voice_dns());
+    let synth = SpeechSynthesizer::cloud_only(Arc::new(cloud));
+
+    let request = SayRequest::new("Hello there.").unwrap();
+    synth.synthesize_request(&request).await.unwrap();
+    synth
+        .synthesize_request(&request.with_voice("alloy").unwrap())
+        .await
+        .unwrap();
+
+    let voices: Vec<serde_json::Value> = broker
+        .captured_requests()
+        .iter()
+        .map(|req| serde_json::from_slice::<serde_json::Value>(&req.body).unwrap()["voice"].clone())
+        .collect();
+    assert_eq!(voices, ["coral", "alloy"]);
+}
+
+#[tokio::test]
+async fn a_transient_failure_falls_back_for_one_segment_only() {
+    let broker = Arc::new(ScriptedBroker::new(
+        [503, 200, 200, 503, 401, 200].map(tts_response).to_vec(),
+    ));
+    let transport = CloudTtsTransport::new(
+        broker.clone(),
+        vec![
+            tts_candidate("api.openai.com", "coral"),
+            tts_candidate("api.x.ai", "ara"),
+        ],
+    )
+    .unwrap()
+    .with_dns_resolver(public_voice_dns());
+
+    transport.synthesize_wav("one", None, 1.0).await.unwrap();
+    transport.synthesize_wav("two", None, 1.0).await.unwrap();
+    // The permanent failure of the fallback does not take the primary down with it.
+    transport
+        .synthesize_wav("three", None, 1.0)
+        .await
+        .unwrap_err();
+    transport.synthesize_wav("four", None, 1.0).await.unwrap();
+
+    let hosts: Vec<bool> = broker
+        .captured_requests()
+        .iter()
+        .map(|req| req.url.contains("api.openai.com"))
+        .collect();
+    assert_eq!(hosts, [true, false, true, true, false, true]);
+    assert_eq!(transport.permanent_failures().await, ["api.x.ai/tts"]);
+}
+
+#[tokio::test]
+async fn a_failed_dns_lookup_is_transient() {
+    let transport = CloudTtsTransport::new(
+        Arc::new(ScriptedBroker::new(Vec::new())),
+        vec![tts_candidate("unresolvable.example.com", "coral")],
+    )
+    .unwrap()
+    .with_dns_resolver(public_voice_dns());
+    for _ in 0..2 {
+        assert!(matches!(
+            transport.synthesize_wav("hi", None, 1.0).await,
+            Err(LiveError::Transport(_))
+        ));
+    }
+    assert_eq!(transport.permanent_failures().await, Vec::<String>::new());
+}
+
+#[test]
+fn say_submit_needs_the_exact_word() {
+    let dictated = "fix the bug where the form isn't submitted";
+    let decision = evaluate_submit_trigger(dictated, SttSubmitTrigger::SaySubmit);
+    assert!(!decision.submit);
+    assert_eq!(decision.trimmed_text, dictated);
+    assert!(evaluate_submit_trigger("run it, Submit!", SttSubmitTrigger::SaySubmit).submit);
+}
+
+#[test]
+fn speakable_splitter_skips_indented_code_blocks() {
+    let mut splitter = SpeakableSplitter::new();
+    let mut spoken = splitter.push(
+        "1. Do this:\n   ```rust\n   fn ignored() {}\n   ```\n                ```\n   ignored\n                ```\nDone now.\n",
+    );
+    spoken.extend(splitter.flush());
+    assert_eq!(spoken, ["1, Do this:", "Done now."]);
+}
+
 #[test]
 fn stt_endpoint_config_validates_models_triggers_and_brokered_requests() {
     // English-only local model rejects non-English language tags.
