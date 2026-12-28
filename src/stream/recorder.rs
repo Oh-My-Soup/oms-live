@@ -152,7 +152,7 @@ impl Recording {
             .events
             .iter()
             .map(|event| {
-                let normalized = normalize_stream_frame(event.frame.clone());
+                let normalized = normalize_stream_frame(event.frame.clone(), redactor);
                 RecordingEvent {
                     at_ms: event.at_ms,
                     frame: redactor.redact_frame_with_pem_state(normalized, &mut pem_state),

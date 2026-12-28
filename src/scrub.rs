@@ -81,7 +81,6 @@ pub(crate) struct BuiltinSecretMatchers {
     jwt: Regex,
     bearer: Regex,
     assignment: Regex,
-    secret_name: Regex,
     connection_url: Regex,
 }
 
@@ -119,11 +118,7 @@ pub(crate) fn builtin_secret_matchers() -> Option<&'static BuiltinSecretMatchers
                 bearer: Regex::new(r"(?i)\b(?:bearer|basic|token)[ \t]+([A-Za-z0-9._~+/=-]{6,})")
                     .ok()?,
                 assignment: Regex::new(
-                    r#"["']?([A-Za-z_][A-Za-z0-9_-]*)["']?\s*(?:=|:)\s*(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s"'`,;{}\[\]]{4,}))"#,
-                )
-                .ok()?,
-                secret_name: Regex::new(
-                    r"(?i)(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|AUTH|CREDENTIAL|PRIVATE|OAUTH|AUTHORIZATION)(?:_|-|$)",
+                    r#"(?:^|[^A-Za-z0-9_-])["']?((?:[A-Za-z_][A-Za-z0-9_-]*)?(?i:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|AUTH|CREDENTIAL|PRIVATE|OAUTH|AUTHORIZATION)(?:(?:_|-)[A-Za-z0-9_-]*)?)["']?\s*(?:=|:)\s*(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s"'`,;{}\[\]]{4,}))"#,
                 )
                 .ok()?,
                 connection_url: Regex::new(
@@ -209,12 +204,6 @@ pub(crate) fn collect_builtin_secret_spans(plain: &str) -> Vec<(usize, usize)> {
         }
     }
     for captures in matchers.assignment.captures_iter(plain) {
-        let Some(name) = captures.get(1) else {
-            continue;
-        };
-        if !matchers.secret_name.is_match(name.as_str()) {
-            continue;
-        }
         if let Some(val) = captures
             .get(2)
             .or_else(|| captures.get(3))
@@ -528,4 +517,173 @@ pub(crate) fn strip_ansi_sequences(input: &str) -> String {
         }
     }
     out
+}
+
+/// Inspect an OSC 8 hyperlink payload (`8;<params>;<uri>`) across raw and percent-decoded
+/// parameters, URI, host, path, query key/value pairs, and fragment segments using `is_secret`
+/// so credentials embedded in hyperlinks can never bypass redaction (`CS-55`).
+#[cfg(feature = "stream")]
+pub(crate) fn osc8_payload_has_secret(
+    payload: &str,
+    mut is_secret: impl FnMut(&str) -> bool,
+) -> bool {
+    let Some(after_prefix) = payload.strip_prefix("8;") else {
+        return false;
+    };
+    let Some((params, uri)) = after_prefix.split_once(';') else {
+        return false;
+    };
+
+    if !params.is_empty() {
+        if osc8_text_has_secret(params, &mut is_secret) {
+            return true;
+        }
+        for part in params.split(':') {
+            if part.is_empty() {
+                continue;
+            }
+            if osc8_text_has_secret(part, &mut is_secret) {
+                return true;
+            }
+            if let Some((raw_key, raw_val)) = part.split_once('=') {
+                let key = percent_decode_lossy(raw_key);
+                let val = percent_decode_lossy(raw_val);
+                if kv_pair_has_secret(&key, &val, &mut is_secret) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if uri.is_empty() {
+        return false;
+    }
+    if osc8_text_has_secret(uri, &mut is_secret) {
+        return true;
+    }
+
+    if let Ok(parsed) = Url::parse(uri) {
+        if let Some(host) = parsed.host_str() {
+            if osc8_text_has_secret(host, &mut is_secret) {
+                return true;
+            }
+        }
+        if osc8_text_has_secret(parsed.path(), &mut is_secret) {
+            return true;
+        }
+        for (key, value) in parsed.query_pairs() {
+            if kv_pair_has_secret(&key, &value, &mut is_secret) {
+                return true;
+            }
+        }
+        if let Some(fragment) = parsed.fragment() {
+            if osc8_fragment_has_secret(fragment, &mut is_secret) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(feature = "stream")]
+fn osc8_text_has_secret(text: &str, is_secret: &mut dyn FnMut(&str) -> bool) -> bool {
+    if is_secret(text) {
+        return true;
+    }
+    if text.contains('%') {
+        let decoded = percent_decode_lossy(text);
+        if decoded != text && is_secret(&decoded) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "stream")]
+fn osc8_fragment_has_secret(fragment: &str, is_secret: &mut dyn FnMut(&str) -> bool) -> bool {
+    if osc8_text_has_secret(fragment, is_secret) {
+        return true;
+    }
+    for segment in fragment.split('&') {
+        if segment.is_empty() {
+            continue;
+        }
+        if osc8_text_has_secret(segment, is_secret) {
+            return true;
+        }
+        if segment.contains('+') || segment.contains('%') {
+            let form_decoded = decode_form_component_lossy(segment);
+            if form_decoded != segment && is_secret(&form_decoded) {
+                return true;
+            }
+        }
+        if let Some((raw_key, raw_val)) = segment.split_once('=') {
+            let key = decode_form_component_lossy(raw_key);
+            let val = decode_form_component_lossy(raw_val);
+            if kv_pair_has_secret(&key, &val, is_secret) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(feature = "stream")]
+fn kv_pair_has_secret(key: &str, value: &str, is_secret: &mut dyn FnMut(&str) -> bool) -> bool {
+    if is_secret(key) || is_secret(value) {
+        return true;
+    }
+    let combined = format!("{key}={value}");
+    if is_secret(&combined) {
+        return true;
+    }
+    if !value.trim().is_empty() && value.chars().any(char::is_whitespace) {
+        let single_line = value.replace(['"', '\r', '\n'], " ");
+        let quoted = format!("{key}=\"{single_line}\"");
+        if is_secret(&quoted) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "stream")]
+fn decode_form_component_lossy(input: &str) -> String {
+    let with_spaces = input.replace('+', " ");
+    percent_decode_lossy(&with_spaces)
+}
+
+#[cfg(feature = "stream")]
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%' {
+            if let (Some(&hi), Some(&lo)) = (
+                bytes.get(index.saturating_add(1)),
+                bytes.get(index.saturating_add(2)),
+            ) {
+                if let (Some(high), Some(low)) = (hex_nibble(hi), hex_nibble(lo)) {
+                    decoded.push(high.saturating_mul(16).saturating_add(low));
+                    index = index.saturating_add(3);
+                    continue;
+                }
+            }
+        }
+        decoded.push(byte);
+        index = index.saturating_add(1);
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+#[cfg(feature = "stream")]
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
+        b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
+        b'A'..=b'F' => Some(byte.saturating_sub(b'A').saturating_add(10)),
+        _ => None,
+    }
 }

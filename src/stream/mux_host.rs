@@ -339,7 +339,7 @@ impl StreamMuxHost {
                         "unexpected control frame".to_owned(),
                     ));
                 };
-                let normalized = normalize_stream_frame(screen_frame);
+                let normalized = normalize_stream_frame(screen_frame, &self.redactor);
                 let redacted = self
                     .redactor
                     .redact_frame_with_pem_state(normalized, &mut pane.pem_state);

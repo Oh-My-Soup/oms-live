@@ -23,11 +23,11 @@ use oms_live::{
     stream::{
         ClipUploadConfig, ClipUploadRequest, ClipUploader, MAX_MUX_PANES, MAX_STREAM_FRAME_BYTES,
         PaintEncoder, PlaybackOptions, PlaybackState, PresentedFrame, REDACTION_PLACEHOLDER,
-        RecordingStartOptions, STREAM_LOCAL_PROTO, STREAM_WIRE_PROTO, StreamChatMessage,
-        StreamConsoleEvent, StreamFrame, StreamLinkState, StreamMuxHost, StreamPlayer,
-        StreamRecorder, StreamRedactor, StreamRedactorConfig, StreamScreen, StreamServerToHost,
-        StreamSessionFrame, StreamStreamerFrame, normalize_stream_row, parse_recording,
-        parse_recording_with_tail, resolve_stream_host_ws_url,
+        RecordingStartOptions, STREAM_HISTORY_LIMIT, STREAM_LOCAL_PROTO, STREAM_WIRE_PROTO,
+        StreamChatMessage, StreamConsoleEvent, StreamFrame, StreamLinkState, StreamMuxHost,
+        StreamPlayer, StreamRecorder, StreamRedactor, StreamRedactorConfig, StreamScreen,
+        StreamServerToHost, StreamSessionFrame, StreamStreamerFrame, normalize_stream_row,
+        parse_recording, parse_recording_with_tail, resolve_stream_host_ws_url,
     },
 };
 use oms_platform_user::private;
@@ -1097,4 +1097,521 @@ fn stream_redactor_encoder_mux_and_recorder_redact_multiline_and_cross_row_pem_k
     let ndjson = scrubbed.to_ndjson().unwrap();
     assert!(!ndjson.contains("MIIEcrossFrameBodySecret"));
     assert!(!ndjson.contains("BEGIN PRIVATE KEY"));
+}
+
+#[test]
+fn paint_encoder_and_recorder_preserve_open_pem_state_across_evicted_scrollback_rows() {
+    let redactor = StreamRedactor::with_builtin_rules().unwrap();
+
+    // Case 1: Single >STREAM_HISTORY_LIMIT push evicts BEGIN PRIVATE KEY; surviving history
+    // body rows and viewport rows until END PRIVATE KEY must remain redacted.
+    let mut encoder = PaintEncoder::new(80, 3, redactor.clone()).unwrap();
+    let total_history = STREAM_HISTORY_LIMIT + 12;
+    let mut overflow_history = Vec::with_capacity(total_history);
+    overflow_history.push("safe header before key".to_owned());
+    overflow_history.push("-----BEGIN RSA PRIVATE KEY-----".to_owned());
+    for idx in 2..total_history {
+        overflow_history.push(format!("MIIEpAIBAAKCAQEAevictedSplitKeyBodyRow{idx}"));
+    }
+
+    encoder
+        .push(PresentedFrame {
+            columns: 80,
+            rows: 3,
+            history: overflow_history,
+            viewport: vec![
+                "MIIEpAIBAAKCAQEAviewportTailBodyRow".to_owned(),
+                "-----END RSA PRIVATE KEY-----".to_owned(),
+                "prompt$ clean after key".to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+
+    let frames = encoder.drain(true);
+    assert_eq!(frames.len(), 2);
+    match &frames[0] {
+        StreamFrame::History { rows } => {
+            assert_eq!(rows.len(), STREAM_HISTORY_LIMIT);
+            assert_eq!(rows[0], "… (13 rows skipped)");
+            for row in &rows[1..] {
+                assert!(!row.contains("evictedSplitKeyBodyRow"));
+                assert_eq!(row, REDACTION_PLACEHOLDER);
+            }
+        }
+        other => panic!("expected history frame, got {other:?}"),
+    }
+    match &frames[1] {
+        StreamFrame::Viewport { rows } => {
+            assert_eq!(rows[0], REDACTION_PLACEHOLDER);
+            assert_eq!(rows[1], REDACTION_PLACEHOLDER);
+            assert_eq!(rows[2], "prompt$ clean after key");
+        }
+        other => panic!("expected viewport frame, got {other:?}"),
+    }
+
+    // Case 2: Multi-push accumulation before drain evicts an OSC66-wrapped BEGIN line pushed in
+    // an earlier paint; surviving rows across both pushes and viewport stay redacted.
+    let mut multi_encoder = PaintEncoder::new(80, 3, redactor.clone()).unwrap();
+    let mut first_history = Vec::with_capacity(1_500);
+    first_history.push("\x1b]66;s=2;-----BEGIN EC PRIVATE KEY-----\x07".to_owned());
+    for idx in 1..1_500 {
+        first_history.push(format!("MHcCAQEEImultiPushBodySecret{idx}"));
+    }
+    multi_encoder
+        .push(PresentedFrame {
+            columns: 80,
+            rows: 3,
+            history: first_history,
+            viewport: vec!["MHcCAQEEIintermediateViewport".to_owned()],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+
+    let mut second_history = Vec::with_capacity(1_000);
+    for idx in 0..1_000 {
+        second_history.push(format!("MHcCAQEEImultiPushTailSecret{idx}"));
+    }
+    multi_encoder
+        .push(PresentedFrame {
+            columns: 80,
+            rows: 3,
+            history: second_history,
+            viewport: vec![
+                "MHcCAQEEImultiPushViewportSecret".to_owned(),
+                "-----END EC PRIVATE KEY-----".to_owned(),
+                "after-multi-push".to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+
+    let multi_frames = multi_encoder.drain(true);
+    assert_eq!(multi_frames.len(), 2);
+    match &multi_frames[0] {
+        StreamFrame::History { rows } => {
+            assert_eq!(rows.len(), STREAM_HISTORY_LIMIT);
+            assert_eq!(rows[0], "… (501 rows skipped)");
+            for row in &rows[1..] {
+                assert!(!row.contains("multiPushBodySecret"));
+                assert!(!row.contains("multiPushTailSecret"));
+                assert_eq!(row, REDACTION_PLACEHOLDER);
+            }
+        }
+        other => panic!("expected history frame, got {other:?}"),
+    }
+    match &multi_frames[1] {
+        StreamFrame::Viewport { rows } => {
+            assert_eq!(rows[0], REDACTION_PLACEHOLDER);
+            assert_eq!(rows[1], REDACTION_PLACEHOLDER);
+            assert_eq!(rows[2], "after-multi-push");
+        }
+        other => panic!("expected viewport frame, got {other:?}"),
+    }
+
+    // Case 3: reset=true followed by >STREAM_HISTORY_LIMIT post-reset history whose evicted
+    // prefix opens a PEM block must not lose post-reset PEM state when drain emits Reset.
+    let mut reset_encoder = PaintEncoder::new(80, 3, redactor.clone()).unwrap();
+    let mut reset_history = Vec::with_capacity(STREAM_HISTORY_LIMIT + 5);
+    reset_history.push("-----BEGIN PRIVATE KEY-----".to_owned());
+    for idx in 1..(STREAM_HISTORY_LIMIT + 5) {
+        reset_history.push(format!("MIIEpostResetHistorySecret{idx}"));
+    }
+    reset_encoder
+        .push(PresentedFrame {
+            columns: 80,
+            rows: 3,
+            history: reset_history,
+            viewport: vec![
+                "MIIEpostResetViewportSecret".to_owned(),
+                "-----END PRIVATE KEY-----".to_owned(),
+                "post-reset-clean".to_owned(),
+            ],
+            reset: true,
+            alt: false,
+        })
+        .unwrap();
+    let reset_frames = reset_encoder.drain(true);
+    assert_eq!(reset_frames.len(), 3);
+    assert_eq!(reset_frames[0], StreamFrame::Reset);
+    match &reset_frames[1] {
+        StreamFrame::History { rows } => {
+            assert_eq!(rows.len(), STREAM_HISTORY_LIMIT);
+            for row in &rows[1..] {
+                assert!(!row.contains("postResetHistorySecret"));
+                assert_eq!(row, REDACTION_PLACEHOLDER);
+            }
+        }
+        other => panic!("expected history frame, got {other:?}"),
+    }
+    match &reset_frames[2] {
+        StreamFrame::Viewport { rows } => {
+            assert_eq!(rows[0], REDACTION_PLACEHOLDER);
+            assert_eq!(rows[1], REDACTION_PLACEHOLDER);
+            assert_eq!(rows[2], "post-reset-clean");
+        }
+        other => panic!("expected viewport frame, got {other:?}"),
+    }
+
+    // Case 4: Evicted END PRIVATE KEY closes an already-open PEM block so subsequent normal
+    // rows are not falsely redacted.
+    let mut close_encoder = PaintEncoder::new(80, 2, redactor.clone()).unwrap();
+    close_encoder
+        .push(PresentedFrame {
+            columns: 80,
+            rows: 2,
+            history: vec!["-----BEGIN PRIVATE KEY-----".to_owned()],
+            viewport: vec!["MIIEopenBodyRow".to_owned(), "MIIEopenBodyRow2".to_owned()],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    let open_frames = close_encoder.drain(true);
+    assert!(matches!(
+        &open_frames[1],
+        StreamFrame::Viewport { rows } if rows[0] == REDACTION_PLACEHOLDER && rows[1] == REDACTION_PLACEHOLDER
+    ));
+
+    let mut closing_history = Vec::with_capacity(STREAM_HISTORY_LIMIT + 5);
+    closing_history.push("-----END PRIVATE KEY-----".to_owned());
+    for idx in 1..(STREAM_HISTORY_LIMIT + 5) {
+        closing_history.push(format!("clean-after-evicted-end-{idx}"));
+    }
+    close_encoder
+        .push(PresentedFrame {
+            columns: 80,
+            rows: 2,
+            history: closing_history,
+            viewport: vec![
+                "clean-viewport-after-evicted-end".to_owned(),
+                "ready".to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    let closed_frames = close_encoder.drain(true);
+    match &closed_frames[0] {
+        StreamFrame::History { rows } => {
+            assert_eq!(rows.len(), STREAM_HISTORY_LIMIT);
+            assert_eq!(rows[1], "clean-after-evicted-end-6");
+            assert_eq!(
+                rows[STREAM_HISTORY_LIMIT - 1],
+                "clean-after-evicted-end-2004"
+            );
+        }
+        other => panic!("expected history frame, got {other:?}"),
+    }
+    match &closed_frames[1] {
+        StreamFrame::Viewport { rows } => {
+            assert_eq!(rows[0], "clean-viewport-after-evicted-end");
+            assert_eq!(rows[1], "ready");
+        }
+        other => panic!("expected viewport frame, got {other:?}"),
+    }
+
+    // Case 5: StreamRecorder persists zero leaked base64 body lines to .ompcast on disk when
+    // scrollback eviction drops BEGIN OPENSSH PRIVATE KEY.
+    let temp = tempfile::tempdir().unwrap();
+    let rec_dir = temp.path().join("pem-evict");
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let mut recorder = StreamRecorder::start_with_clock(
+        RecordingStartOptions {
+            recordings_dir: rec_dir,
+            relative_filename: "evicted-pem.ompcast".to_owned(),
+            cols: 80,
+            rows: 3,
+            title: "pem eviction".to_owned(),
+            created_at: "2026-12-28T00:00:00Z".to_owned(),
+            redactor,
+        },
+        clock,
+    )
+    .unwrap();
+
+    let mut disk_history = Vec::with_capacity(STREAM_HISTORY_LIMIT + 10);
+    disk_history.push("-----BEGIN OPENSSH PRIVATE KEY-----".to_owned());
+    for idx in 1..(STREAM_HISTORY_LIMIT + 10) {
+        disk_history.push(format!("b3BlbnNzaC1rZXktdjEsecretDiskBody{idx}"));
+    }
+    recorder
+        .record_paint(PresentedFrame {
+            columns: 80,
+            rows: 3,
+            history: disk_history,
+            viewport: vec![
+                "b3BlbnNzaC1rZXktdjEsecretDiskViewport".to_owned(),
+                "-----END OPENSSH PRIVATE KEY-----".to_owned(),
+                "disk-clean-row".to_owned(),
+            ],
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+    let path = recorder.path().to_path_buf();
+    recorder.finish().unwrap();
+
+    let raw_on_disk = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw_on_disk.contains("secretDiskBody"));
+    assert!(!raw_on_disk.contains("secretDiskViewport"));
+    assert!(!raw_on_disk.contains("BEGIN OPENSSH PRIVATE KEY"));
+    assert!(raw_on_disk.contains(REDACTION_PLACEHOLDER));
+    assert!(raw_on_disk.contains("disk-clean-row"));
+}
+
+#[test]
+fn paint_encoder_and_redactor_scrub_osc8_hyperlink_secrets_in_query_fragment_mailto_and_params() {
+    let registered_literal = "oms-osc8-registered-literal-secret-99";
+    let redactor = StreamRedactor::new(StreamRedactorConfig {
+        literal_secrets: vec![registered_literal.to_owned()],
+        extra_patterns: vec![r"OSC8CUST-[0-9]{6}".to_owned()],
+    })
+    .unwrap();
+
+    let secret_cases: &[(&str, &str, &str, bool)] = &[
+        // (row, forbidden_secret_needle, expected_visible_label, caught_by_builtin_normalize)
+        (
+            "\x1b]8;;https://app.example.com/auth?token=query_secret_token_999\x1b\\open-query\x1b]8;;\x1b\\",
+            "query_secret_token_999",
+            "open-query",
+            true,
+        ),
+        (
+            "\x1b]8;;https://app.example.com/cb?page=2&api_key=sk-proj-query-key-123456\x1b\\open-second-param\x1b]8;;\x1b\\",
+            "sk-proj-query-key-123456",
+            "open-second-param",
+            true,
+        ),
+        (
+            "\x1b]8;;https://app.example.com/s?jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.query_jwt_sig_123\x1b\\open-qjwt\x1b]8;;\x1b\\",
+            "query_jwt_sig_123",
+            "open-qjwt",
+            true,
+        ),
+        (
+            "\x1b]8;;https://app.example.com/s?note=Bearer%20query_bearer_secret_888\x1b\\open-qbearer\x1b]8;;\x1b\\",
+            "query_bearer_secret_888",
+            "open-qbearer",
+            true,
+        ),
+        (
+            "\x1b]8;;https://app.example.com/s?ref=oms-osc8-registered-literal-secret-99\x1b\\open-qlit\x1b]8;;\x1b\\",
+            registered_literal,
+            "open-qlit",
+            false,
+        ),
+        (
+            "\x1b]8;;https://app.example.com/s?id=OSC8CUST-654321\x1b\\open-qregex\x1b]8;;\x1b\\",
+            "OSC8CUST-654321",
+            "open-qregex",
+            false,
+        ),
+        (
+            "\x1b]8;;https://app.example.com/cb#access_token=fragment_oauth_secret_777&token_type=bearer\x1b\\open-foauth\x1b]8;;\x1b\\",
+            "fragment_oauth_secret_777",
+            "open-foauth",
+            true,
+        ),
+        (
+            "\x1b]8;;https://app.example.com/cb#eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MiJ9.frag_jwt_sig_456\x1b\\open-fjwt\x1b]8;;\x1b\\",
+            "frag_jwt_sig_456",
+            "open-fjwt",
+            true,
+        ),
+        (
+            "\x1b]8;;https://app.example.com/cb#sk-live-fragment-key-654321\x1b\\open-fkey\x1b]8;;\x1b\\",
+            "sk-live-fragment-key-654321",
+            "open-fkey",
+            true,
+        ),
+        (
+            "\x1b]8;;https://app.example.com/cb#oms-osc8-registered-literal-secret-99\x1b\\open-flit\x1b]8;;\x1b\\",
+            registered_literal,
+            "open-flit",
+            false,
+        ),
+        (
+            "\x1b]8;;mailto:ops@example.com?subject=Auth&body=Bearer%20mailto_bearer_secret_555\x1b\\mail-bearer\x1b]8;;\x1b\\",
+            "mailto_bearer_secret_555",
+            "mail-bearer",
+            true,
+        ),
+        (
+            "\x1b]8;;mailto:ops@example.com?subject=Key&body=api_key%3Dmailto_assigned_secret_444\x1b\\mail-assign\x1b]8;;\x1b\\",
+            "mailto_assigned_secret_444",
+            "mail-assign",
+            true,
+        ),
+        (
+            "\x1b]8;;mailto:ops@example.com?body=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MyJ9.mailto_jwt_sig_789\x1b\\mail-jwt\x1b]8;;\x1b\\",
+            "mailto_jwt_sig_789",
+            "mail-jwt",
+            true,
+        ),
+        (
+            "\x1b]8;;mailto:sk-ant-mailto-secret-321@example.com\x1b\\mail-addr\x1b]8;;\x1b\\",
+            "sk-ant-mailto-secret-321",
+            "mail-addr",
+            true,
+        ),
+        (
+            "\x1b]8;;mailto:ops@example.com?body=oms-osc8-registered-literal-secret-99\x1b\\mail-lit\x1b]8;;\x1b\\",
+            registered_literal,
+            "mail-lit",
+            false,
+        ),
+        (
+            "\x1b]8;id=sk-live-param-secret-111;https://example.com\x1b\\param-link\x1b]8;;\x1b\\",
+            "sk-live-param-secret-111",
+            "param-link",
+            true,
+        ),
+        (
+            "\x1bPtmux;\x1b\x1b]8;;https://app.example.com/?token=tmux_osc8_secret_222\x1b\x1b\\tmux-link\x1b\x1b]8;;\x1b\x1b\\\x1b\\",
+            "tmux_osc8_secret_222",
+            "tmux-link",
+            true,
+        ),
+        (
+            "\x1b]8;;https://app.example.com/?token=bel_osc8_secret_333\x07bel-link\x1b]8;;\x07",
+            "bel_osc8_secret_333",
+            "bel-link",
+            true,
+        ),
+    ];
+
+    let benign_https =
+        "\x1b]8;;https://example.com/docs?page=2&lang=en#install\x1b\\docs\x1b]8;;\x1b\\";
+    let benign_mailto =
+        "\x1b]8;id=doc-1;mailto:ops@example.com?subject=Hello%20Team\x1b\\email\x1b]8;;\x1b\\";
+    let mixed_row = format!(
+        "{benign_https} and \x1b]8;;https://app.example.com/?token=mixed_row_secret_101\x1b\\secret-label\x1b]8;;\x1b\\"
+    );
+
+    // 1. PaintEncoder scrubs every secret OSC 8 URI across both History and Viewport while
+    // preserving benign OSC 8 links.
+    let mut viewport_rows: Vec<String> = secret_cases
+        .iter()
+        .map(|(row, _, _, _)| (*row).to_owned())
+        .collect();
+    viewport_rows.push(benign_https.to_owned());
+    viewport_rows.push(benign_mailto.to_owned());
+    viewport_rows.push(mixed_row.clone());
+
+    let row_count = u16::try_from(viewport_rows.len()).unwrap();
+    let mut encoder = PaintEncoder::new(120, row_count, redactor.clone()).unwrap();
+    encoder
+        .push(PresentedFrame {
+            columns: 120,
+            rows: row_count,
+            history: secret_cases
+                .iter()
+                .map(|(row, _, _, _)| (*row).to_owned())
+                .collect(),
+            viewport: viewport_rows.clone(),
+            reset: false,
+            alt: false,
+        })
+        .unwrap();
+
+    let frames = encoder.drain(true);
+    assert_eq!(frames.len(), 2);
+    for frame in &frames {
+        let rows = match frame {
+            StreamFrame::History { rows } | StreamFrame::Viewport { rows } => rows,
+            other => panic!("unexpected frame {other:?}"),
+        };
+        for (idx, (_, secret_needle, label, _)) in secret_cases.iter().enumerate() {
+            let output_row = &rows[idx];
+            assert!(
+                !output_row.contains(secret_needle),
+                "leaked `{secret_needle}` in encoded row `{output_row}`"
+            );
+            assert!(
+                output_row.contains(label),
+                "visible label `{label}` missing from encoded row `{output_row}`"
+            );
+        }
+    }
+    match &frames[1] {
+        StreamFrame::Viewport { rows } => {
+            let benign_start = secret_cases.len();
+            assert_eq!(rows[benign_start], benign_https);
+            assert_eq!(rows[benign_start + 1], benign_mailto);
+            let encoded_mixed = &rows[benign_start + 2];
+            assert!(encoded_mixed.contains(benign_https));
+            assert!(encoded_mixed.contains("secret-label"));
+            assert!(!encoded_mixed.contains("mixed_row_secret_101"));
+        }
+        other => panic!("expected viewport frame, got {other:?}"),
+    }
+
+    // 2. Direct StreamRedactor::redact_row and standalone normalize_stream_row checks.
+    for &(row, secret_needle, label, builtin_caught) in secret_cases {
+        let redacted = redactor.redact_row(row);
+        assert!(
+            !redacted.contains(secret_needle),
+            "StreamRedactor::redact_row leaked `{secret_needle}` in `{redacted}`"
+        );
+        assert!(redacted.contains(label));
+        if builtin_caught {
+            let normalized = normalize_stream_row(row);
+            assert!(
+                !normalized.contains(secret_needle),
+                "normalize_stream_row leaked `{secret_needle}` in `{normalized}`"
+            );
+            assert!(normalized.contains(label));
+        }
+    }
+    assert_eq!(redactor.redact_row(benign_https), benign_https);
+    assert_eq!(redactor.redact_row(benign_mailto), benign_mailto);
+    assert_eq!(normalize_stream_row(benign_https), benign_https);
+    assert_eq!(normalize_stream_row(benign_mailto), benign_mailto);
+
+    // 3. StreamMuxHost and Recording::redact_with scrub OSC 8 secrets (including registered
+    // literal secrets) from untrusted local frames and .ompcast files.
+    let mut host = StreamMuxHost::new("OSC8 mux", redactor.clone()).unwrap();
+    let hello = serde_json::to_vec(&StreamSessionFrame::Hello {
+        proto: STREAM_LOCAL_PROTO,
+        session_id: "sess-osc8".to_owned(),
+        title: "osc8".to_owned(),
+        cols: 120,
+        rows: 3,
+    })
+    .unwrap();
+    host.ingest_local_line(1, &hello).unwrap();
+    let mux_vp = serde_json::to_vec(&StreamSessionFrame::Viewport {
+        rows: vec![
+            "\x1b]8;;https://app.example.com/?token=mux_osc8_secret_900\x1b\\mux-query\x1b]8;;\x1b\\"
+                .to_owned(),
+            "\x1b]8;;mailto:ops@example.com?body=oms-osc8-registered-literal-secret-99\x1b\\mux-mail\x1b]8;;\x1b\\"
+                .to_owned(),
+            benign_https.to_owned(),
+        ],
+    })
+    .unwrap();
+    host.ingest_local_line(1, &mux_vp).unwrap();
+    let mux_screen = host.pane_screen(1).unwrap();
+    assert!(!mux_screen.viewport[0].contains("mux_osc8_secret_900"));
+    assert!(mux_screen.viewport[0].contains("mux-query"));
+    assert!(!mux_screen.viewport[1].contains(registered_literal));
+    assert!(mux_screen.viewport[1].contains("mux-mail"));
+    assert_eq!(mux_screen.viewport[2], benign_https);
+
+    let raw_rec = parse_recording(concat!(
+        r#"{"ompcast":1,"cols":120,"rows":2,"title":"osc8","createdAt":"2026-12-28T00:00:00Z"}"#,
+        "\n",
+        r#"[0,{"t":"viewport","rows":["\u001b]8;;https://app.example.com/#access_token=rec_frag_secret_700\u001b\\rec-frag\u001b]8;;\u001b\\","\u001b]8;;mailto:ops@example.com?body=oms-osc8-registered-literal-secret-99\u001b\\rec-mail\u001b]8;;\u001b\\"]}]"#,
+        "\n"
+    ))
+    .unwrap();
+    let scrubbed_rec = raw_rec.redact_with(&redactor);
+    let scrubbed_ndjson = scrubbed_rec.to_ndjson().unwrap();
+    assert!(!scrubbed_ndjson.contains("rec_frag_secret_700"));
+    assert!(!scrubbed_ndjson.contains(registered_literal));
+    assert!(scrubbed_ndjson.contains("rec-frag"));
+    assert!(scrubbed_ndjson.contains("rec-mail"));
 }

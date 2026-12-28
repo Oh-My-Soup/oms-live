@@ -8,12 +8,12 @@ use url::Url;
 
 use crate::{
     LiveError,
-    scrub::sanitize_single_line_terminal,
+    scrub::{collect_builtin_secret_spans, osc8_payload_has_secret, sanitize_single_line_terminal},
     stream::{
         protocol::{
             PresentedFrame, STREAM_HISTORY_LIMIT, StreamFrame, StreamRow, validate_dimensions,
         },
-        redactor::{PemStreamState, StreamRedactor},
+        redactor::{PemStreamState, StreamRedactor, advance_pem_block_state},
     },
 };
 
@@ -28,14 +28,27 @@ const MAX_TMUX_NESTING_DEPTH: usize = 4;
 
 /// Convert one terminal row into the stream-safe ANSI subset.
 ///
-/// Only SGR (`ESC [ ... m`) and OSC 8 hyperlinks survive. OSC 66 contributes its visible text
-/// payload without terminal-specific scaling, while Kitty/iTerm2/Sixel graphics placements
-/// collapse to `[image]`.
+/// Only SGR (`ESC [ ... m`) and secret-free safe-scheme OSC 8 hyperlinks survive. OSC 66
+/// contributes its visible text payload without terminal-specific scaling, while
+/// Kitty/iTerm2/Sixel graphics placements collapse to `[image]`.
 pub fn normalize_stream_row(row: &str) -> StreamRow {
-    normalize_stream_row_depth(row, 0)
+    normalize_stream_row_depth(row, 0, None)
 }
 
-fn normalize_stream_row_depth(row: &str, depth: usize) -> StreamRow {
+/// Convert one terminal row into the stream-safe ANSI subset while checking every OSC 8
+/// hyperlink payload against `redactor` (or built-in secret rules when `redactor` is `None`).
+pub(crate) fn normalize_stream_row_with_redactor(
+    row: &str,
+    redactor: Option<&StreamRedactor>,
+) -> StreamRow {
+    normalize_stream_row_depth(row, 0, redactor)
+}
+
+fn normalize_stream_row_depth(
+    row: &str,
+    depth: usize,
+    redactor: Option<&StreamRedactor>,
+) -> StreamRow {
     if row.contains(IMAGE_PLACEHOLDER) {
         return "[image]".to_owned();
     }
@@ -132,7 +145,7 @@ fn normalize_stream_row_depth(row: &str, depth: usize) -> StreamRow {
             let payload = row.get(payload_start..end).unwrap_or("");
 
             if kind == b']' && payload.starts_with("8;") {
-                if is_safe_osc8_payload(payload) {
+                if is_safe_osc8_payload(payload, redactor) {
                     if let Some(osc8) = row.get(index..sequence_end) {
                         output.push_str(osc8);
                     }
@@ -153,7 +166,8 @@ fn normalize_stream_row_depth(row: &str, depth: usize) -> StreamRow {
             } else if kind == b'P' && depth < MAX_TMUX_NESTING_DEPTH {
                 if let Some(tmux_inner) = payload.strip_prefix("tmux;") {
                     let unescaped = tmux_inner.replace("\x1b\x1b", "\x1b");
-                    let nested = normalize_stream_row_depth(&unescaped, depth.saturating_add(1));
+                    let nested =
+                        normalize_stream_row_depth(&unescaped, depth.saturating_add(1), redactor);
                     if nested == "[image]" {
                         image = true;
                     } else {
@@ -180,7 +194,7 @@ fn normalize_stream_row_depth(row: &str, depth: usize) -> StreamRow {
     if image { "[image]".to_owned() } else { output }
 }
 
-fn is_safe_osc8_payload(payload: &str) -> bool {
+fn is_safe_osc8_payload(payload: &str, redactor: Option<&StreamRedactor>) -> bool {
     let Some(after_prefix) = payload.strip_prefix("8;") else {
         return false;
     };
@@ -194,31 +208,52 @@ fn is_safe_osc8_payload(payload: &str) -> bool {
     {
         return false;
     }
-    if uri.is_empty() {
-        return true;
+    if !uri.is_empty() {
+        let Ok(parsed) = Url::parse(uri) else {
+            return false;
+        };
+        if !matches!(parsed.scheme(), "http" | "https" | "mailto")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return false;
+        }
     }
-    let Ok(parsed) = Url::parse(uri) else {
-        return false;
+    let has_secret = match redactor {
+        Some(active_redactor) => active_redactor.osc8_payload_contains_secret(payload),
+        None => osc8_payload_has_secret(payload, |text| {
+            !collect_builtin_secret_spans(text).is_empty()
+        }),
     };
-    matches!(parsed.scheme(), "http" | "https" | "mailto")
-        && parsed.username().is_empty()
-        && parsed.password().is_none()
+    !has_secret
 }
 
-/// Normalize every terminal row carried by a [`StreamFrame`] into the stream-safe ANSI subset.
-pub(crate) fn normalize_stream_frame(frame: StreamFrame) -> StreamFrame {
+/// Normalize every terminal row carried by a [`StreamFrame`] into the stream-safe ANSI subset,
+/// passing OSC 8 hyperlink payloads through `redactor`.
+pub(crate) fn normalize_stream_frame(frame: StreamFrame, redactor: &StreamRedactor) -> StreamFrame {
     match frame {
         StreamFrame::Resize { cols, rows } => StreamFrame::Resize { cols, rows },
         StreamFrame::History { rows } => StreamFrame::History {
-            rows: rows.iter().map(|row| normalize_stream_row(row)).collect(),
+            rows: rows
+                .iter()
+                .map(|row| normalize_stream_row_with_redactor(row, Some(redactor)))
+                .collect(),
         },
         StreamFrame::Viewport { rows } => StreamFrame::Viewport {
-            rows: rows.iter().map(|row| normalize_stream_row(row)).collect(),
+            rows: rows
+                .iter()
+                .map(|row| normalize_stream_row_with_redactor(row, Some(redactor)))
+                .collect(),
         },
         StreamFrame::Patch { ops, rows } => StreamFrame::Patch {
             ops: ops
                 .into_iter()
-                .map(|(index, row)| (index, normalize_stream_row(&row)))
+                .map(|(index, row)| {
+                    (
+                        index,
+                        normalize_stream_row_with_redactor(&row, Some(redactor)),
+                    )
+                })
                 .collect(),
             rows,
         },
@@ -322,6 +357,7 @@ impl PaintEncoder {
             self.pending_force_full = true;
             self.pending_history.clear();
             self.pending_history_skipped = 0;
+            self.pem_state.reset();
         }
         if !paint.history.is_empty() {
             self.pending_history.extend(paint.history);
@@ -334,7 +370,11 @@ impl PaintEncoder {
                 let target = STREAM_HISTORY_LIMIT.saturating_sub(1);
                 let excess = self.pending_history.len().saturating_sub(target);
                 self.pending_history_skipped = self.pending_history_skipped.saturating_add(excess);
-                self.pending_history.drain(..excess);
+                for dropped_row in self.pending_history.drain(..excess) {
+                    let normalized =
+                        normalize_stream_row_with_redactor(&dropped_row, Some(&self.redactor));
+                    advance_pem_block_state(&normalized, self.pem_state.history_in_pem_mut());
+                }
             }
         }
         if paint.columns != self.pending_columns || paint.rows != self.pending_rows {
@@ -373,7 +413,6 @@ impl PaintEncoder {
     pub fn drain(&mut self, emit_screen: bool) -> Vec<StreamFrame> {
         let mut frames = Vec::new();
         if self.pending_reset {
-            self.pem_state.reset();
             frames.push(StreamFrame::Reset);
         }
         if !self.pending_history.is_empty() || self.pending_history_skipped > 0 {
@@ -480,8 +519,8 @@ impl PaintEncoder {
         rows.iter()
             .map(|row| {
                 let was_in_pem = *in_pem_block;
-                let normalized = normalize_stream_row(row);
                 let encoded = if was_in_pem {
+                    let normalized = normalize_stream_row_with_redactor(row, Some(&self.redactor));
                     self.redactor
                         .redact_row_with_pem_state(&normalized, in_pem_block)
                 } else if let Some(hit) = next_cache.get(row) {
@@ -489,6 +528,7 @@ impl PaintEncoder {
                 } else if let Some(hit) = self.row_cache.get(row) {
                     hit.clone()
                 } else {
+                    let normalized = normalize_stream_row_with_redactor(row, Some(&self.redactor));
                     self.redactor
                         .redact_row_with_pem_state(&normalized, in_pem_block)
                 };

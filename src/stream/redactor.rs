@@ -18,7 +18,7 @@ use crate::{
     LiveError,
     scrub::{
         collect_builtin_secret_spans, last_pem_private_key_begin_end, last_pem_private_key_end_end,
-        replace_merged_spans, strip_ansi_sequences,
+        osc8_payload_has_secret, replace_merged_spans, strip_ansi_sequences,
     },
     stream::protocol::{MAX_STREAM_ROWS, StreamFrame, StreamRow},
 };
@@ -234,6 +234,8 @@ impl StreamRedactor {
         if spans.is_empty() {
             return if kernel_changed {
                 kernel_text
+            } else if row.contains("\x1b]8;") {
+                self.strip_secret_osc8_sequences(row)
             } else {
                 row.to_owned()
             };
@@ -242,28 +244,31 @@ impl StreamRedactor {
         replace_merged_spans(&kernel_text, spans, REDACTION_PLACEHOLDER)
     }
 
+    /// Return `true` when `plain` matches any registered literal secret (via
+    /// `oms-redaction-kernel`), typed secret prefix, extra regex, or built-in secret rule.
+    pub(crate) fn contains_secret(&self, plain: &str) -> bool {
+        if plain.is_empty() {
+            return false;
+        }
+        let kernel_bytes = self.kernel.redact_bytes(plain.as_bytes());
+        if kernel_bytes.as_slice() != plain.as_bytes() {
+            return true;
+        }
+        !self.collect_sensitive_spans(plain).is_empty()
+    }
+
+    /// Return `true` when an OSC 8 hyperlink payload (`8;<params>;<uri>`) carries any secret
+    /// matched by this redactor (`CS-55`).
+    pub(crate) fn osc8_payload_contains_secret(&self, payload: &str) -> bool {
+        osc8_payload_has_secret(payload, |text| self.contains_secret(text))
+    }
+
     /// Redact a single row while updating cross-row PEM private-key block state so base64 key
     /// body rows following a `-----BEGIN ... PRIVATE KEY-----` row are always masked (`CS-55`).
     pub fn redact_row_with_pem_state(&self, row: &str, in_pem_block: &mut bool) -> StreamRow {
-        let plain = strip_ansi_sequences(row);
-        let last_begin = last_pem_private_key_begin_end(&plain);
-        let last_end = last_pem_private_key_end_end(&plain);
-
-        if *in_pem_block {
-            if let Some(end_pos) = last_end {
-                // Close unless a new BEGIN marker appears after END on the same row.
-                *in_pem_block = last_begin.is_some_and(|begin_pos| begin_pos > end_pos);
-            }
+        if advance_pem_block_state(row, in_pem_block) {
             return REDACTION_PLACEHOLDER.to_owned();
         }
-
-        if let Some(begin_pos) = last_begin {
-            if last_end.is_none_or(|end_pos| end_pos < begin_pos) {
-                *in_pem_block = true;
-            }
-            return self.redact_row(row);
-        }
-
         self.redact_row(row)
     }
 
@@ -398,6 +403,92 @@ impl StreamRedactor {
 
         spans
     }
+
+    fn strip_secret_osc8_sequences(&self, row: &str) -> String {
+        let bytes = row.as_bytes();
+        let mut output = String::with_capacity(row.len());
+        let mut cursor = 0usize;
+        let mut index = 0usize;
+
+        while index < bytes.len() {
+            let is_osc8 = bytes.get(index) == Some(&0x1b)
+                && bytes.get(index.saturating_add(1)) == Some(&b']')
+                && row
+                    .get(index.saturating_add(2)..)
+                    .is_some_and(|rest| rest.starts_with("8;"));
+            if !is_osc8 {
+                let step = row
+                    .get(index..)
+                    .and_then(|rest| rest.chars().next())
+                    .map_or(1, char::len_utf8);
+                index = index.saturating_add(step);
+                continue;
+            }
+
+            let payload_start = index.saturating_add(2);
+            let mut end = payload_start;
+            let mut terminated = false;
+            let mut terminated_by_st = false;
+            while end < bytes.len() {
+                if bytes.get(end) == Some(&0x07) {
+                    terminated = true;
+                    break;
+                }
+                if bytes.get(end) == Some(&0x1b) && bytes.get(end.saturating_add(1)) == Some(&b'\\')
+                {
+                    terminated = true;
+                    terminated_by_st = true;
+                    break;
+                }
+                end = end.saturating_add(1);
+            }
+
+            if !terminated {
+                if let Some(prefix) = row.get(cursor..index) {
+                    output.push_str(prefix);
+                }
+                return output;
+            }
+
+            let terminator_len = if terminated_by_st { 2usize } else { 1usize };
+            let sequence_end = end.saturating_add(terminator_len).min(bytes.len());
+            let payload = row.get(payload_start..end).unwrap_or("");
+            if self.osc8_payload_contains_secret(payload) {
+                if let Some(prefix) = row.get(cursor..index) {
+                    output.push_str(prefix);
+                }
+                cursor = sequence_end;
+            }
+            index = sequence_end;
+        }
+
+        if let Some(tail) = row.get(cursor..) {
+            output.push_str(tail);
+        }
+        output
+    }
+}
+
+/// Advance cross-row PEM private-key block state for one normalized row and return whether the
+/// stream was already inside an open PEM block prior to `row` (`CS-55`).
+pub(crate) fn advance_pem_block_state(row: &str, in_pem_block: &mut bool) -> bool {
+    let was_in_pem = *in_pem_block;
+    let plain = strip_ansi_sequences(row);
+    let last_begin = last_pem_private_key_begin_end(&plain);
+    let last_end = last_pem_private_key_end_end(&plain);
+
+    if was_in_pem {
+        if let Some(end_pos) = last_end {
+            // Close unless a new BEGIN marker appears after END on the same row.
+            *in_pem_block = last_begin.is_some_and(|begin_pos| begin_pos > end_pos);
+        }
+    } else if let Some(begin_pos) = last_begin {
+        if last_end.is_none_or(|end_pos| end_pos < begin_pos) {
+            *in_pem_block = true;
+        }
+    }
+
+    was_in_pem
 }
 
 fn compile_regex(pattern: &str) -> Result<Regex, LiveError> {
